@@ -86,7 +86,7 @@ impl WindowsDriver {
         timestamp_ns: u64,
         nv12_data: &[u8],
     ) -> io::Result<()> {
-        let expected_payload_len = expected_nv12_payload_len(width, height)?;
+        let expected_payload_len = crate::output::expected_nv12_payload_len(width, height)?;
         if nv12_data.len() != expected_payload_len {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -140,32 +140,6 @@ impl Default for WindowsDriver {
     fn default() -> Self {
         Self::new()
     }
-}
-
-#[cfg(target_os = "windows")]
-fn expected_nv12_payload_len(width: u32, height: u32) -> io::Result<usize> {
-    if width == 0 || height == 0 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "frame dimensions must be greater than zero",
-        ));
-    }
-
-    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "NV12 frame dimensions must be even",
-        ));
-    }
-
-    let pixels = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "frame dimensions overflow"))?;
-
-    let chroma = pixels / 2;
-    pixels
-        .checked_add(chroma)
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "NV12 payload size overflow"))
 }
 
 #[cfg(target_os = "windows")]

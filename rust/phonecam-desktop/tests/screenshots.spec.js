@@ -45,6 +45,9 @@ for (const [name, [status, label]] of Object.entries(shots)) {
       : undefined;
     await installReceiver(page, status, sample);
     if (status.connected) {
+      // Hold the first frame so the next poll can't revoke its URL during decode.
+      await page.clock.install({ time: 0 });
+      await page.clock.pauseAt(60_000);
       await page.addInitScript(() => {
         localStorage.setItem("phonecam_settings", JSON.stringify({
           resolution: "1920x1080", fps: "60", codec: "hevc"
@@ -52,6 +55,7 @@ for (const [name, [status, label]] of Object.entries(shots)) {
       });
     }
     await page.goto("/");
+    if (status.connected) await page.clock.runFor(1);
     await expect(page.locator("#status-indicator .status-text")).toHaveText(label, { timeout: 10_000 });
     if (["pairing", "preview-only"].includes(name)) await expect(page.locator("#qr-code-image")).toBeVisible();
     if (status.connected) {

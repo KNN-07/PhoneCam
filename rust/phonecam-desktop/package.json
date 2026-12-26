@@ -14,7 +14,7 @@
     "@tauri-apps/api": "2.10.1"
   },
   "devDependencies": {
-    "@playwright/test": "1.58.2",
+    "@playwright/test": "1.66.1",
     "@tauri-apps/cli": "2.11.4",
     "vite": "8.2.6"
   }

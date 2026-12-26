@@ -345,16 +345,34 @@ impl FrameOutput for OutputDevice {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn expected_nv12_payload_len(width: u32, height: u32) -> std::io::Result<usize> {
+    use std::io::{Error, ErrorKind};
+
+    if width == 0 || height == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "frame dimensions must be greater than zero",
+        ));
+    }
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "NV12 frame dimensions must be even",
+        ));
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_add(pixels / 2))
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "NV12 payload size overflow"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn packed_nv12(frame: &Nv12Frame) -> Result<Vec<u8>, String> {
+    let capacity =
+        expected_nv12_payload_len(frame.width, frame.height).map_err(|error| error.to_string())?;
     let width = frame.width as usize;
     let height = frame.height as usize;
-    if width == 0
-        || height == 0
-        || width % 2 != 0
-        || height % 2 != 0
-        || frame.y_stride < width
-        || frame.uv_stride < width
-    {
+    if frame.y_stride < width || frame.uv_stride < width {
         return Err("invalid NV12 frame layout for native output driver".to_string());
     }
 
@@ -370,10 +388,6 @@ fn packed_nv12(frame: &Nv12Frame) -> Result<Vec<u8>, String> {
         return Err("NV12 frame planes are shorter than their stride layout".to_string());
     }
 
-    let capacity = width
-        .checked_mul(height)
-        .and_then(|pixels| pixels.checked_add(pixels / 2))
-        .ok_or_else(|| "NV12 output size overflow".to_string())?;
     let mut data = Vec::with_capacity(capacity);
     for row in 0..height {
         let start = row * frame.y_stride;
@@ -389,9 +403,21 @@ fn packed_nv12(frame: &Nv12Frame) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        packed_nv12, NativeFormatEvent, NativeOutputFormat, NativePixelFormat, FORMAT_EVENT_SIZE,
+        expected_nv12_payload_len, packed_nv12, NativeFormatEvent, NativeOutputFormat,
+        NativePixelFormat, FORMAT_EVENT_SIZE,
     };
     use crate::decode::Nv12Frame;
+
+    #[test]
+    fn native_nv12_payload_requires_even_nonzero_dimensions_and_checked_size() {
+        assert_eq!(expected_nv12_payload_len(3840, 2160).unwrap(), 12_441_600);
+        for (width, height) in [(0, 2), (2, 0), (3, 2), (2, 3), (u32::MAX - 1, u32::MAX - 1)] {
+            assert_eq!(
+                expected_nv12_payload_len(width, height).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
 
     #[test]
     fn native_output_packs_strided_nv12_planes() {
