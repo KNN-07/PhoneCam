@@ -35,7 +35,9 @@ final class VideoEncoder {
         self.bitrate = bitrate
     }
 
-    deinit { stop() }
+    deinit {
+        if let compressionSession { VTCompressionSessionInvalidate(compressionSession) }
+    }
 
     func start() throws {
         try encoderQueue.sync {
@@ -55,12 +57,14 @@ final class VideoEncoder {
     }
 
     func requestKeyFrame() {
-        encoderQueue.async { self.forceNextKeyFrame = true }
+        encoderQueue.async { [weak self] in self?.forceNextKeyFrame = true }
     }
 
     func encode(sampleBuffer: CMSampleBuffer) {
-        encoderQueue.async { [weak self] in
-            guard let self, let session = self.compressionSession,
+        // Keep AVFoundation's late-frame dropping effective. An unbounded async
+        // dispatch here would retain every camera buffer while the codec stalls.
+        encoderQueue.sync {
+            guard let session = self.compressionSession,
                   let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
             else { return }
             let dimensions = CVImageBufferGetEncodedSize(imageBuffer)
@@ -80,9 +84,16 @@ final class VideoEncoder {
                 presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
                 duration: CMSampleBufferGetDuration(sampleBuffer),
                 frameProperties: properties,
-                sourceFrameRefcon: nil,
                 infoFlagsOut: &flags
-            )
+            ) { [weak self] status, flags, output in
+                guard let self else { return }
+                guard status == noErr else {
+                    self.onFatalError?(.encodeFailed(status))
+                    return
+                }
+                guard !flags.contains(.frameDropped), let output else { return }
+                self.handleCompressedSampleBuffer(output)
+            }
             if status != noErr { self.onFatalError?(.encodeFailed(status)) }
         }
     }
@@ -108,12 +119,14 @@ final class VideoEncoder {
             encoderSpecification: specification,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
-            outputCallback: compressionOutputCallback,
-            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            outputCallback: nil,
+            refcon: nil,
             compressionSessionOut: &session
         )
         guard status == noErr, let session else { throw EncoderError.sessionCreationFailed(status) }
-        compressionSession = session
+        defer {
+            if compressionSession == nil { VTCompressionSessionInvalidate(session) }
+        }
 
         try set(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
         try set(session, kVTCompressionPropertyKey_ProfileLevel, codec.profileLevel)
@@ -145,6 +158,7 @@ final class VideoEncoder {
                 throw EncoderError.hardwareEncoderUnavailable
             }
         }
+        compressionSession = session
     }
 
     private func set(_ session: VTCompressionSession, _ key: CFString, _ value: CFTypeRef) throws {
@@ -152,7 +166,7 @@ final class VideoEncoder {
         guard status == noErr else { throw EncoderError.propertyFailed(key, status) }
     }
 
-    fileprivate func handleCompressedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+    private func handleCompressedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let format = CMSampleBufferGetFormatDescription(sampleBuffer),
               let block = CMSampleBufferGetDataBuffer(sampleBuffer)
@@ -164,6 +178,7 @@ final class VideoEncoder {
         do {
             let parameterInfo = try parameterSets(from: format, include: keyframe)
             let length = CMBlockBufferGetDataLength(block)
+            guard length > 0 else { throw EncoderError.malformedAccessUnit }
             var bytes = Data(count: length)
             let copyStatus = bytes.withUnsafeMutableBytes { raw in
                 CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: raw.baseAddress!)
@@ -244,15 +259,19 @@ final class VideoEncoder {
         nalLengthBytes: Int,
         parameterSets: [Data]
     ) throws -> Data {
-        guard (1...4).contains(nalLengthBytes) else { throw EncoderError.malformedAccessUnit }
+        guard (1...4).contains(nalLengthBytes), !lengthPrefixedData.isEmpty else {
+            throw EncoderError.malformedAccessUnit
+        }
         var output = Data()
+        output.reserveCapacity(lengthPrefixedData.count)
         for set in parameterSets {
+            guard !set.isEmpty else { throw EncoderError.missingParameterSets }
             output.append(startCode)
             output.append(set)
         }
-        var offset = 0
-        while offset < lengthPrefixedData.count {
-            guard offset + nalLengthBytes <= lengthPrefixedData.count else {
+        var offset = lengthPrefixedData.startIndex
+        while offset < lengthPrefixedData.endIndex {
+            guard nalLengthBytes <= lengthPrefixedData.endIndex - offset else {
                 throw EncoderError.malformedAccessUnit
             }
             var length = 0
@@ -260,7 +279,7 @@ final class VideoEncoder {
                 length = (length << 8) | Int(byte)
             }
             offset += nalLengthBytes
-            guard length > 0, offset + length <= lengthPrefixedData.count else {
+            guard length > 0, length <= lengthPrefixedData.endIndex - offset else {
                 throw EncoderError.malformedAccessUnit
             }
             output.append(startCode)
@@ -280,19 +299,10 @@ final class VideoEncoder {
         return !(dictionary[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
     }
 
-    private static func toMicroseconds(_ time: CMTime) -> UInt64 {
-        guard time.timescale > 0 else { return 0 }
-        return UInt64(max(0, time.value * 1_000_000 / Int64(time.timescale)))
+    static func toMicroseconds(_ time: CMTime) -> UInt64 {
+        guard time.isNumeric, time.value > 0 else { return 0 }
+        let converted = time.convertScale(1_000_000, method: .roundTowardZero)
+        guard converted.isNumeric, converted.timescale == 1_000_000 else { return 0 }
+        return UInt64(converted.value)
     }
-}
-
-private let compressionOutputCallback: VTCompressionOutputCallback = {
-    refcon, _, status, _, sampleBuffer in
-    guard let refcon else { return }
-    let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
-    guard status == noErr, let sampleBuffer else {
-        encoder.onFatalError?(.encodeFailed(status))
-        return
-    }
-    encoder.handleCompressedSampleBuffer(sampleBuffer)
 }

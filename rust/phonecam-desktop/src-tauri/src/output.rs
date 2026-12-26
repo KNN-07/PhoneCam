@@ -1,5 +1,54 @@
 use crate::decode::Nv12Frame;
 use phonecam_protocol::StreamProfile;
+
+pub(crate) trait FrameOutput {
+    // Some native consumers select a fixed format before the phone connects.
+    fn required_format(&mut self) -> Result<Option<NativeOutputFormat>, String> {
+        Ok(None)
+    }
+
+    fn preflight(&self, profile: &StreamProfile) -> Result<(), String>;
+    fn commit(&mut self, profile: &StreamProfile) -> Result<(), String>;
+    fn output_format(&self) -> Option<NativeOutputFormat>;
+    fn write_frame(&mut self, frame: &Nv12Frame, timestamp_ns: u64) -> Result<(), String>;
+}
+
+// Decoding and the viewfinder are usable before the OS camera is installed.
+// A missing device never reports a committed native format.
+impl FrameOutput for Option<OutputDevice> {
+    fn required_format(&mut self) -> Result<Option<NativeOutputFormat>, String> {
+        match self {
+            Some(output) => output.required_format(),
+            None => Ok(None),
+        }
+    }
+
+    fn preflight(&self, profile: &StreamProfile) -> Result<(), String> {
+        match self {
+            Some(output) => output.preflight(profile),
+            None => profile.validate().map_err(|error| error.to_string()),
+        }
+    }
+
+    fn commit(&mut self, profile: &StreamProfile) -> Result<(), String> {
+        match self {
+            Some(output) => output.commit(profile),
+            None => self.preflight(profile),
+        }
+    }
+
+    fn output_format(&self) -> Option<NativeOutputFormat> {
+        self.as_ref().and_then(FrameOutput::output_format)
+    }
+
+    fn write_frame(&mut self, frame: &Nv12Frame, timestamp_ns: u64) -> Result<(), String> {
+        match self {
+            Some(output) => output.write_frame(frame, timestamp_ns),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativePixelFormat {
@@ -13,6 +62,12 @@ pub struct NativeOutputFormat {
     pub height: u16,
     pub fps: u8,
     pub pixel_format: NativePixelFormat,
+}
+
+impl NativeOutputFormat {
+    pub(crate) fn matches(self, profile: StreamProfile) -> bool {
+        self.width == profile.width && self.height == profile.height && self.fps == profile.fps
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -86,9 +141,9 @@ use phonecam_driver_linux::{ensure_v4l2loopback_loaded, list_devices, PixelForma
 #[cfg(target_os = "linux")]
 use crate::convert::Nv12ToYuyvConverter;
 #[cfg(target_os = "macos")]
-use crate::driver_macos::MacOsDriver;
+use crate::driver_macos::MacOsDriver as NativeDriver;
 #[cfg(target_os = "windows")]
-use crate::driver_windows::WindowsDriver;
+use crate::driver_windows::WindowsDriver as NativeDriver;
 
 #[cfg(target_os = "linux")]
 pub struct OutputDevice {
@@ -122,7 +177,11 @@ impl OutputDevice {
             committed_profile: None,
         })
     }
-    pub fn preflight(&self, profile: &StreamProfile) -> Result<(), String> {
+}
+
+#[cfg(target_os = "linux")]
+impl FrameOutput for OutputDevice {
+    fn preflight(&self, profile: &StreamProfile) -> Result<(), String> {
         profile
             .validate()
             .map_err(|error| format!("unsupported output profile: {error}"))?;
@@ -144,7 +203,7 @@ impl OutputDevice {
         Ok(())
     }
 
-    pub fn commit(&mut self, profile: &StreamProfile) -> Result<(), String> {
+    fn commit(&mut self, profile: &StreamProfile) -> Result<(), String> {
         self.preflight(profile)?;
         self.device
             .set_format(
@@ -161,7 +220,7 @@ impl OutputDevice {
         self.committed_profile = Some(*profile);
         Ok(())
     }
-    pub fn output_format(&self) -> Option<NativeOutputFormat> {
+    fn output_format(&self) -> Option<NativeOutputFormat> {
         self.committed_profile.map(|profile| NativeOutputFormat {
             width: profile.width,
             height: profile.height,
@@ -170,7 +229,7 @@ impl OutputDevice {
         })
     }
 
-    pub fn write_frame(&mut self, frame: &Nv12Frame, _timestamp_ns: u64) -> Result<(), String> {
+    fn write_frame(&mut self, frame: &Nv12Frame, _timestamp_ns: u64) -> Result<(), String> {
         let profile = self
             .committed_profile
             .ok_or_else(|| "output profile has not been committed".to_owned())?;
@@ -210,150 +269,78 @@ fn preferred_output_device_path() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+const DRIVER_NAME: &str = "CMIO camera extension";
+#[cfg(target_os = "windows")]
+const DRIVER_NAME: &str = "DirectShow filter";
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub struct OutputDevice {
-    driver: MacOsDriver,
-    committed_profile: Option<StreamProfile>,
+    driver: NativeDriver,
+    committed: Option<NativeOutputFormat>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl OutputDevice {
     pub fn open() -> Result<Self, String> {
-        let mut driver = MacOsDriver::new();
-        driver
-            .connect()
-            .map_err(|err| format!("failed to connect to the CMIO extension: {err}"))?;
+        let mut driver = NativeDriver::new();
+        driver.connect().map_err(|err| format!(
+            "Could not connect to the {DRIVER_NAME}. Check installation and select PhoneCam in your video app. {err}"
+        ))?;
         Ok(Self {
             driver,
-            committed_profile: None,
+            committed: None,
         })
     }
+}
 
-    pub fn preflight(&self, profile: &StreamProfile) -> Result<(), String> {
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl FrameOutput for OutputDevice {
+    fn required_format(&mut self) -> Result<Option<NativeOutputFormat>, String> {
+        let bytes = self
+            .driver
+            .read_format_event()
+            .map_err(|error| format!("failed reading {DRIVER_NAME} negotiated format: {error}"))?;
+        let format = NativeFormatEvent::parse(&bytes)?.format;
+        if format.pixel_format != NativePixelFormat::Nv12 {
+            return Err(format!("{DRIVER_NAME} requires NV12 output"));
+        }
+        Ok(Some(format))
+    }
+
+    fn preflight(&self, profile: &StreamProfile) -> Result<(), String> {
         profile
             .validate()
             .map_err(|error| format!("unsupported output profile: {error}"))
     }
 
-    pub fn commit(&mut self, profile: &StreamProfile) -> Result<(), String> {
+    fn commit(&mut self, profile: &StreamProfile) -> Result<(), String> {
         self.preflight(profile)?;
-        let bytes = self
-            .driver
-            .read_format_event()
-            .map_err(|error| format!("failed reading CMIO negotiated format: {error}"))?;
-        let native = NativeFormatEvent::parse(&bytes)?;
-        if native.format.width != profile.width
-            || native.format.height != profile.height
-            || native.format.fps != profile.fps
-            || native.format.pixel_format != NativePixelFormat::Nv12
-        {
+        let format = self.required_format()?.ok_or("no format negotiated")?;
+        if !format.matches(*profile) {
             return Err(format!(
-                "CMIO selected {}x{}@{} {:?}, not requested {}x{}@{} NV12",
-                native.format.width,
-                native.format.height,
-                native.format.fps,
-                native.format.pixel_format,
-                profile.width,
-                profile.height,
-                profile.fps
+                "{DRIVER_NAME} selected {}x{}@{}, requested {}x{}@{}",
+                format.width, format.height, format.fps, profile.width, profile.height, profile.fps
             ));
         }
-        self.committed_profile = Some(*profile);
+        self.committed = Some(format);
         Ok(())
     }
-    pub fn output_format(&self) -> Option<NativeOutputFormat> {
-        self.committed_profile.map(|profile| NativeOutputFormat {
-            width: profile.width,
-            height: profile.height,
-            fps: profile.fps,
-            pixel_format: NativePixelFormat::Nv12,
-        })
+
+    fn output_format(&self) -> Option<NativeOutputFormat> {
+        self.committed
     }
 
-    pub fn write_frame(&mut self, frame: &Nv12Frame, timestamp_ns: u64) -> Result<(), String> {
-        let profile = self
-            .committed_profile
-            .ok_or_else(|| "output profile has not been committed".to_owned())?;
-        if frame.width != u32::from(profile.width) || frame.height != u32::from(profile.height) {
+    fn write_frame(&mut self, frame: &Nv12Frame, timestamp_ns: u64) -> Result<(), String> {
+        let format = self
+            .committed
+            .ok_or("output profile has not been committed")?;
+        if frame.width != u32::from(format.width) || frame.height != u32::from(format.height) {
             return Err("decoded frame does not match committed input profile".to_owned());
         }
         let data = packed_nv12(frame)?;
         self.driver
             .write_frame(frame.width, frame.height, timestamp_ns, &data)
-            .map_err(|err| format!("failed writing frame to the CMIO extension: {err}"))
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub struct OutputDevice {
-    driver: WindowsDriver,
-    committed_profile: Option<StreamProfile>,
-}
-
-#[cfg(target_os = "windows")]
-impl OutputDevice {
-    pub fn open() -> Result<Self, String> {
-        let mut driver = WindowsDriver::new();
-        driver
-            .connect()
-            .map_err(|err| format!("failed to connect to the DirectShow filter: {err}"))?;
-        Ok(Self {
-            driver,
-            committed_profile: None,
-        })
-    }
-
-    pub fn preflight(&self, profile: &StreamProfile) -> Result<(), String> {
-        profile
-            .validate()
-            .map_err(|error| format!("unsupported output profile: {error}"))
-    }
-
-    pub fn commit(&mut self, profile: &StreamProfile) -> Result<(), String> {
-        self.preflight(profile)?;
-        let bytes = self
-            .driver
-            .read_format_event()
-            .map_err(|error| format!("failed reading DirectShow negotiated format: {error}"))?;
-        let native = NativeFormatEvent::parse(&bytes)?;
-        if native.format.width != profile.width
-            || native.format.height != profile.height
-            || native.format.fps != profile.fps
-            || native.format.pixel_format != NativePixelFormat::Nv12
-        {
-            return Err(format!(
-                "DirectShow selected {}x{}@{} {:?}, not requested {}x{}@{} NV12",
-                native.format.width,
-                native.format.height,
-                native.format.fps,
-                native.format.pixel_format,
-                profile.width,
-                profile.height,
-                profile.fps
-            ));
-        }
-        self.committed_profile = Some(*profile);
-        Ok(())
-    }
-    pub fn output_format(&self) -> Option<NativeOutputFormat> {
-        self.committed_profile.map(|profile| NativeOutputFormat {
-            width: profile.width,
-            height: profile.height,
-            fps: profile.fps,
-            pixel_format: NativePixelFormat::Nv12,
-        })
-    }
-
-    pub fn write_frame(&mut self, frame: &Nv12Frame, timestamp_ns: u64) -> Result<(), String> {
-        let profile = self
-            .committed_profile
-            .ok_or_else(|| "output profile has not been committed".to_owned())?;
-        if frame.width != u32::from(profile.width) || frame.height != u32::from(profile.height) {
-            return Err("decoded frame does not match committed input profile".to_owned());
-        }
-        let data = packed_nv12(frame)?;
-        self.driver
-            .write_frame(frame.width, frame.height, timestamp_ns, &data)
-            .map_err(|err| format!("failed writing frame to the DirectShow filter: {err}"))
+            .map_err(|err| format!("failed writing frame to the {DRIVER_NAME}: {err}"))
     }
 }
 

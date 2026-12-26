@@ -1,15 +1,13 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
-use phonecam_discovery::ServicePublisher;
 use phonecam_protocol::{
     CameraControl, Handshake, Message, StreamConfigurationOutcome, StreamProfile, VideoCodec,
     PROTOCOL_VERSION, SUPPORTED_DIMENSIONS, SUPPORTED_FRAME_RATES,
 };
-use phonecam_transport::{ConnectionState, PhoneCamServer, TransportConnection};
+use phonecam_transport::{ConnectionState, TransportConnection};
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as TokioMutex},
     task::JoinHandle,
@@ -19,11 +17,12 @@ use tokio::{
 use crate::{
     adb::AdbManager,
     decode::{DecodeEvent, DecodeWorker},
-    output::{NativeOutputFormat, OutputDevice},
+    output::{FrameOutput, NativeOutputFormat, OutputDevice},
+    preview::Preview,
+    receiver::ReceiverMode,
 };
 
 pub const DEFAULT_LISTEN_PORT: u16 = 7_878;
-const DEFAULT_DEVICE_NAME: &str = "PhoneCam Desktop";
 const CONFIGURATION_TIMEOUT: Duration = Duration::from_secs(5);
 const PIPELINE_COMMAND_CAPACITY: usize = 8;
 
@@ -37,6 +36,10 @@ pub enum CodecPreference {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PipelineStatus {
     pub connected: bool,
+    pub listen_port: Option<u16>,
+    pub usb: bool,
+    pub usb_mode: Option<&'static str>,
+    pub output_error: Option<String>,
     pub state: String,
     pub last_error: Option<String>,
     pub supported_profiles: Vec<StreamProfile>,
@@ -48,6 +51,10 @@ impl PipelineStatus {
     fn disconnected() -> Self {
         Self {
             connected: false,
+            listen_port: None,
+            usb: false,
+            usb_mode: None,
+            output_error: None,
             state: "disconnected".to_owned(),
             last_error: None,
             supported_profiles: Vec::new(),
@@ -71,21 +78,18 @@ impl PipelineStatus {
         Self {
             connected: true,
             state: "connected".to_owned(),
-            last_error: None,
             supported_profiles,
             active_profile: Some(active_profile),
             output_format,
+            ..Self::disconnected()
         }
     }
 
     fn error(message: String) -> Self {
         Self {
-            connected: false,
             state: "error".to_owned(),
             last_error: Some(message),
-            supported_profiles: Vec::new(),
-            active_profile: None,
-            output_format: None,
+            ..Self::disconnected()
         }
     }
 }
@@ -104,7 +108,7 @@ struct PipelineRuntime {
     worker: Option<JoinHandle<()>>,
     active_connection_sender: Arc<TokioMutex<Option<mpsc::Sender<Message>>>>,
     active_command_sender: Arc<TokioMutex<Option<mpsc::Sender<PipelineCommand>>>>,
-    usb_forward: Option<UsbForwardSession>,
+    session: Option<Arc<Session>>,
 }
 
 struct PipelineCommand {
@@ -112,19 +116,35 @@ struct PipelineCommand {
     height: u16,
     fps: u8,
     preference: CodecPreference,
-    reply: oneshot::Sender<Result<StreamProfile, String>>,
+    reply: ConfigurationReply,
 }
 
-#[derive(Debug, Clone)]
-struct UsbForwardSession {
-    serial: String,
-    local_port: u16,
+impl PipelineRuntime {
+    // The worker never takes the runtime lock. Keep it until the listener
+    // and tunnel have closed so a concurrent restart cannot lose its state.
+    async fn stop(&mut self) -> Result<(), String> {
+        if let Some(shutdown) = self.shutdown_tx.take() {
+            let _ = shutdown.send(true);
+        }
+        let result = match self.worker.as_mut() {
+            Some(worker) => worker
+                .await
+                .map_err(|error| format!("pipeline worker join failed: {error}")),
+            None => Ok(()),
+        };
+        self.worker = None;
+        self.session = None;
+        *self.active_connection_sender.lock().await = None;
+        *self.active_command_sender.lock().await = None;
+        let _ = self.status_tx.send(PipelineStatus::disconnected());
+        result
+    }
 }
 
-#[derive(Debug, Clone)]
-enum PipelineStartMode {
-    Wifi,
-    Usb { serial: Option<String> },
+struct Session {
+    mode: ReceiverMode,
+    preview: Preview,
+    output_error: OnceLock<String>,
 }
 
 impl PipelineManager {
@@ -138,7 +158,7 @@ impl PipelineManager {
                 worker: None,
                 active_connection_sender: Arc::new(TokioMutex::new(None)),
                 active_command_sender: Arc::new(TokioMutex::new(None)),
-                usb_forward: None,
+                session: None,
             })),
             configure_lock: Arc::new(TokioMutex::new(())),
             adb_manager: AdbManager::new(),
@@ -146,96 +166,106 @@ impl PipelineManager {
     }
 
     pub async fn start(&self, port: u16) -> Result<(), String> {
-        self.start_with_mode(port, PipelineStartMode::Wifi).await
-    }
-
-    pub async fn start_usb(&self, port: u16, serial: Option<String>) -> Result<(), String> {
-        self.start_with_mode(port, PipelineStartMode::Usb { serial })
+        self.start_with_mode(ReceiverMode::parse("wifi", port)?)
             .await
     }
 
-    async fn start_with_mode(&self, port: u16, mode: PipelineStartMode) -> Result<(), String> {
-        let listen_port = if port == 0 { DEFAULT_LISTEN_PORT } else { port };
+    pub(crate) async fn start_with_mode(&self, mode: ReceiverMode) -> Result<(), String> {
         let mut runtime = self.runtime.lock().await;
-        if let Some(existing_worker) = runtime.worker.as_ref() {
-            if existing_worker.is_finished() {
-                runtime.worker.take();
-                runtime.shutdown_tx.take();
-            } else {
-                return Ok(());
+        runtime.stop().await?;
+        let adb = self.adb_manager.clone();
+        let adb_serial = if let ReceiverMode::Adb { port, serial } = &mode {
+            // Only the explicit debugging fallback may run ADB. The phone
+            // always uses its own fixed port, even with a custom host port.
+            match adb
+                .reverse(DEFAULT_LISTEN_PORT, *port, serial.as_deref())
+                .await
+            {
+                Ok(serial) => Some(serial),
+                Err(error) => {
+                    let message = format!("failed to set up ADB USB reverse tunnel: {error}");
+                    let _ = runtime
+                        .status_tx
+                        .send(PipelineStatus::error(message.clone()));
+                    return Err(message);
+                }
             }
-        }
-
-        let usb_forward = match mode {
-            PipelineStartMode::Wifi => None,
-            PipelineStartMode::Usb { serial } => {
-                let selected_serial = self
-                    .adb_manager
-                    .reverse(listen_port, listen_port, serial.as_deref())
-                    .await
-                    .map_err(|error| format!("failed to set up ADB USB reverse tunnel: {error}"))?;
-                Some(UsbForwardSession {
-                    serial: selected_serial,
-                    local_port: listen_port,
-                })
-            }
+        } else {
+            None
         };
+        let session = Arc::new(Session {
+            mode,
+            preview: Preview::default(),
+            output_error: OnceLock::new(),
+        });
         let status_tx = runtime.status_tx.clone();
         let active_connection_sender = runtime.active_connection_sender.clone();
         let active_command_sender = runtime.active_command_sender.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        runtime.usb_forward = usb_forward;
+        runtime.session = Some(session.clone());
         runtime.shutdown_tx = Some(shutdown_tx);
         runtime.worker = Some(tokio::spawn(async move {
             run_pipeline(
-                listen_port,
+                &session,
                 status_tx,
                 shutdown_rx,
                 active_connection_sender,
                 active_command_sender,
             )
             .await;
+            session.preview.clear();
+            if let Some(serial) = adb_serial {
+                if let Err(error) = adb.kill_reverse(DEFAULT_LISTEN_PORT, Some(&serial)).await {
+                    log::warn!("failed to remove ADB reverse tunnel: {error}");
+                }
+            }
         }));
         Ok(())
     }
 
     pub async fn stop(&self) -> Result<(), String> {
-        let (shutdown_tx, worker, connection_sender, command_sender, usb_forward) = {
-            let mut runtime = self.runtime.lock().await;
-            (
-                runtime.shutdown_tx.take(),
-                runtime.worker.take(),
-                runtime.active_connection_sender.clone(),
-                runtime.active_command_sender.clone(),
-                runtime.usb_forward.take(),
-            )
-        };
-        if let Some(shutdown_tx) = shutdown_tx {
-            let _ = shutdown_tx.send(true);
-        }
-        if let Some(worker) = worker {
-            worker
-                .await
-                .map_err(|error| format!("pipeline worker join failed: {error}"))?;
-        }
-        *connection_sender.lock().await = None;
-        *command_sender.lock().await = None;
-        if let Some(usb_forward) = usb_forward {
-            if let Err(error) = self
-                .adb_manager
-                .kill_reverse(usb_forward.local_port, Some(&usb_forward.serial))
-                .await
-            {
-                log::warn!("failed to remove ADB reverse tunnel: {error}");
-            }
-        }
+        self.runtime.lock().await.stop().await
+    }
+
+    pub async fn wifi_port(&self) -> Result<u16, String> {
         let runtime = self.runtime.lock().await;
-        let _ = runtime.status_tx.send(PipelineStatus::disconnected());
-        Ok(())
+        match runtime.session.as_deref().map(|s| &s.mode) {
+            Some(ReceiverMode::Wifi(port)) => Ok(*port),
+            _ => Err("start the Wi-Fi receiver to pair by QR code".to_owned()),
+        }
+    }
+
+    pub async fn preview_frame(&self) -> Result<Vec<u8>, String> {
+        let Some(session) = self.runtime.lock().await.session.clone() else {
+            return Ok(Vec::new());
+        };
+        let jpeg = session.preview.take_jpeg().await?;
+        // Compression may finish after a disconnect or another pairing.
+        let runtime = self.runtime.lock().await;
+        if runtime
+            .session
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &session))
+            && runtime.status_rx.borrow().connected
+        {
+            Ok(jpeg)
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     pub async fn status(&self) -> PipelineStatus {
-        self.runtime.lock().await.status_rx.borrow().clone()
+        let runtime = self.runtime.lock().await;
+        let mut status = runtime.status_rx.borrow().clone();
+        if let Some(session) = &runtime.session {
+            status.usb_mode = session.mode.usb_mode();
+            status.usb = status.usb_mode.is_some();
+            if status.connected || status.state == "listening" {
+                status.listen_port = session.mode.listen_addr().map(|addr| addr.port());
+                status.output_error = session.output_error.get().cloned();
+            }
+        }
+        status
     }
 
     pub async fn switch_camera(&self, front: bool) -> Result<(), String> {
@@ -247,12 +277,7 @@ impl PipelineManager {
         .await
         .clone()
         .ok_or_else(|| "no active phone connection for camera switch".to_owned())?;
-        sender
-            .send(Message::CameraControl(CameraControl::SwitchCamera {
-                front,
-            }))
-            .await
-            .map_err(|_| "failed to send camera switch: connection closed".to_owned())
+        send_control(&sender, CameraControl::SwitchCamera { front }).await
     }
 
     pub async fn configure_stream(
@@ -295,7 +320,7 @@ impl Default for PipelineManager {
 }
 
 async fn run_pipeline(
-    listen_port: u16,
+    session: &Session,
     status_tx: watch::Sender<PipelineStatus>,
     mut shutdown_rx: watch::Receiver<bool>,
     active_connection_sender: Arc<TokioMutex<Option<mpsc::Sender<Message>>>>,
@@ -304,65 +329,34 @@ async fn run_pipeline(
     *active_connection_sender.lock().await = None;
     *active_command_sender.lock().await = None;
 
-    let output = match OutputDevice::open() {
-        Ok(output) => output,
-        Err(error) => {
-            let _ = status_tx.send(PipelineStatus::error(error));
-            return;
-        }
-    };
+    let output = OutputDevice::open()
+        .map_err(|error| {
+            let _ = session.output_error.set(error);
+        })
+        .ok();
     let local_profiles = qualified_output_profiles(&output);
-    if !local_profiles.contains(&StreamProfile::H264_720P30) {
+    if local_profiles.is_empty() {
         let _ = status_tx.send(PipelineStatus::error(
-            "decoder/output qualification rejected mandatory H.264 720p30".to_owned(),
+            "The selected camera output supports no PhoneCam profiles.".to_owned(),
         ));
         return;
     }
     let local_handshake = Handshake {
         version: PROTOCOL_VERSION,
-        device_name: DEFAULT_DEVICE_NAME.to_owned(),
+        device_name: crate::desktop_device_name(),
         supported_profiles: local_profiles.clone(),
         active_profile: None,
     };
-    let _publisher = match ServicePublisher::publish(
-        DEFAULT_DEVICE_NAME,
-        listen_port,
-        env!("CARGO_PKG_VERSION"),
-    ) {
-        Ok(publisher) => publisher,
-        Err(error) => {
-            let _ = status_tx.send(PipelineStatus::error(format!(
-                "mDNS advertisement failed: {error}"
-            )));
-            return;
-        }
-    };
-    let listen_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port);
-    let server = match PhoneCamServer::bind(listen_addr, local_handshake).await {
-        Ok(server) => server,
-        Err(error) => {
-            let _ = status_tx.send(PipelineStatus::error(format!(
-                "transport bind failed on {listen_addr}: {error}"
-            )));
-            return;
-        }
-    };
     let _ = status_tx.send(PipelineStatus::listening());
-    let accepted = tokio::select! {
-        _ = shutdown_rx.changed() => {
-            let _ = status_tx.send(PipelineStatus::disconnected());
-            return;
-        }
-        accepted = server.accept() => accepted,
-    };
-    let mut connection = match accepted {
-        Ok(connection) => connection,
-        Err(error) => {
-            let _ = status_tx.send(PipelineStatus::error(format!(
-                "transport accept failed: {error}"
-            )));
-            return;
-        }
+    let mut connection = tokio::select! {
+        _ = shutdown_rx.changed() => return,
+        result = session.mode.pair(local_handshake) => match result {
+            Ok(connection) => connection,
+            Err(error) => {
+                let _ = status_tx.send(PipelineStatus::error(error));
+                return;
+            }
+        },
     };
     let (command_tx, command_rx) = mpsc::channel(PIPELINE_COMMAND_CAPACITY);
     *active_connection_sender.lock().await = Some(connection.sender().clone());
@@ -374,6 +368,7 @@ async fn run_pipeline(
         local_profiles,
         command_rx,
         &status_tx,
+        &session.preview,
         &mut shutdown_rx,
     )
     .await;
@@ -389,7 +384,7 @@ async fn run_pipeline(
     *active_command_sender.lock().await = None;
 }
 
-fn qualified_output_profiles(output: &OutputDevice) -> Vec<StreamProfile> {
+fn qualified_output_profiles(output: &impl FrameOutput) -> Vec<StreamProfile> {
     let mut profiles = Vec::new();
     for codec in [VideoCodec::H264, VideoCodec::Hevc] {
         for (width, height) in SUPPORTED_DIMENSIONS {
@@ -415,23 +410,68 @@ enum StreamExit {
     ShutdownRequested,
 }
 
-enum PendingKind {
-    Configure {
-        prior: StreamProfile,
-        reply: Option<oneshot::Sender<Result<StreamProfile, String>>>,
-    },
-    Compensation {
-        prior: StreamProfile,
-        error: String,
-        reply: Option<oneshot::Sender<Result<StreamProfile, String>>>,
-    },
-}
+type ConfigurationReply = oneshot::Sender<Result<StreamProfile, String>>;
 
 struct PendingConfiguration {
     request_id: u32,
     requested: StreamProfile,
     deadline: Instant,
-    kind: PendingKind,
+    reply: Option<ConfigurationReply>,
+    // Set when restoring the last committed profile after a failed change.
+    restore_reason: Option<String>,
+}
+
+impl PendingConfiguration {
+    fn requires_native_format(&self) -> bool {
+        self.reply.is_none() && self.restore_reason.is_none()
+    }
+
+    async fn match_output(
+        connection: &TransportConnection,
+        counter: &mut u32,
+        profiles: &[StreamProfile],
+        active: StreamProfile,
+    ) -> Result<Self, String> {
+        let requested = profiles.iter().find(|p| p.codec == active.codec)
+            .or_else(|| profiles.first())
+            .ok_or("The phone cannot produce the format selected by the video app. Try 720p at 30 fps.")?;
+        Self::send(connection, counter, *requested, None, None).await
+    }
+
+    async fn send(
+        connection: &TransportConnection,
+        counter: &mut u32,
+        requested: StreamProfile,
+        reply: Option<ConfigurationReply>,
+        restore_reason: Option<String>,
+    ) -> Result<Self, String> {
+        let request_id = next_request_id(counter);
+        send_control(
+            connection.sender(),
+            CameraControl::ConfigureStream {
+                request_id,
+                profile: requested,
+            },
+        )
+        .await?;
+        Ok(Self {
+            request_id,
+            requested,
+            deadline: Instant::now() + CONFIGURATION_TIMEOUT,
+            reply,
+            restore_reason,
+        })
+    }
+}
+
+async fn send_control(
+    sender: &mpsc::Sender<Message>,
+    control: CameraControl,
+) -> Result<(), String> {
+    sender
+        .send_timeout(Message::CameraControl(control), Duration::from_secs(1))
+        .await
+        .map_err(|error| format!("could not queue camera control: {error}"))
 }
 
 fn next_request_id(counter: &mut u32) -> u32 {
@@ -442,11 +482,17 @@ fn next_request_id(counter: &mut u32) -> u32 {
     *counter
 }
 
-fn common_profiles(local: &[StreamProfile], peer: &[StreamProfile]) -> Vec<StreamProfile> {
+fn common_profiles(
+    local: &[StreamProfile],
+    peer: &[StreamProfile],
+    required: Option<NativeOutputFormat>,
+) -> Vec<StreamProfile> {
     local
         .iter()
         .copied()
-        .filter(|profile| peer.contains(profile))
+        .filter(|profile| {
+            peer.contains(profile) && required.is_none_or(|format| format.matches(*profile))
+        })
         .collect()
 }
 
@@ -486,57 +532,58 @@ fn accepts_applied_profile(
         && applied.fps == requested.fps
 }
 
-async fn send_configuration(
-    connection: &TransportConnection,
-    request_id: u32,
+async fn commit_profile(
+    output: &mut impl FrameOutput,
+    decoder: &mut DecodeWorker,
     profile: StreamProfile,
 ) -> Result<(), String> {
-    connection
-        .sender()
-        .send(Message::CameraControl(CameraControl::ConfigureStream {
-            request_id,
-            profile,
-        }))
+    output.commit(&profile)?;
+    decoder
+        .reset(profile.codec)
         .await
-        .map_err(|_| "failed to send stream configuration: connection closed".to_owned())
+        .map_err(|error| format!("decoder reset failed: {error:?}"))
 }
 
 async fn stream_connection(
     connection: &mut TransportConnection,
-    mut output: OutputDevice,
+    mut output: impl FrameOutput,
     local_profiles: Vec<StreamProfile>,
     mut command_rx: mpsc::Receiver<PipelineCommand>,
     status_tx: &watch::Sender<PipelineStatus>,
+    preview: &Preview,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<StreamExit, String> {
     let peer_handshake = connection.peer_handshake().clone();
     let mut peer_profiles = peer_handshake.supported_profiles;
-    let mut common = common_profiles(&local_profiles, &peer_profiles);
+    let mut required = output.required_format()?;
+    let mut common = common_profiles(&local_profiles, &peer_profiles, required);
     let mut active = peer_handshake
         .active_profile
         .ok_or_else(|| "mobile handshake omitted its active stream profile".to_owned())?;
-    if !common.contains(&active) {
-        return Err("mobile active profile is outside the common profile set".to_owned());
-    }
-    output.commit(&active)?;
     let mut decoder = DecodeWorker::new()
         .map_err(|error| format!("decoder worker initialization failed: {error:?}"))?;
-    decoder
-        .reset(active.codec)
-        .await
-        .map_err(|error| format!("initial decoder reset failed: {error:?}"))?;
-    let _ = status_tx.send(PipelineStatus::connected(
-        common.clone(),
-        active,
-        output.output_format(),
-    ));
+    let mut request_counter = 0u32;
+    // DirectShow and CMIO may already have selected a different format
+    // from the camera's default. Negotiate before writing the first frame.
+    let mut pending = if common.contains(&active) {
+        commit_profile(&mut output, &mut decoder, active).await?;
+        let _ = status_tx.send(PipelineStatus::connected(
+            common.clone(),
+            active,
+            output.output_format(),
+        ));
+        None
+    } else {
+        Some(
+            PendingConfiguration::match_output(connection, &mut request_counter, &common, active)
+                .await?,
+        )
+    };
 
     let mut state_rx = connection.subscribe_state();
     let mut ticker = interval(Duration::from_millis(100));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut request_counter = 0u32;
-    let mut pending: Option<PendingConfiguration> = None;
-    let mut keyframe_request_in_flight = false;
+    let mut keyframe_retry: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -550,21 +597,42 @@ async fn stream_connection(
                 }
             }
             _ = ticker.tick() => {
-                if pending.as_ref().is_some_and(|pending| Instant::now() >= pending.deadline) {
-                    let expired = pending.take().expect("checked pending");
-                    match expired.kind {
-                        PendingKind::Configure { reply, .. } => {
-                            if let Some(reply) = reply {
-                                let _ = reply.send(Err("stream configuration timed out".to_owned()));
-                            }
-                        }
-                        PendingKind::Compensation { error, reply, .. } => {
-                            if let Some(reply) = reply {
-                                let _ = reply.send(Err(error.clone()));
-                            }
-                            return Err(format!("stream compensation timed out after: {error}"));
+                if pending.is_none() {
+                    let selected = output.required_format()?;
+                    if selected != required {
+                        required = selected;
+                        common = common_profiles(&local_profiles, &peer_profiles, required);
+                        if !common.contains(&active) {
+                            pending = Some(PendingConfiguration::match_output(
+                                connection, &mut request_counter, &common, active,
+                            ).await?);
                         }
                     }
+                }
+                if keyframe_retry.is_some_and(|deadline| Instant::now() >= deadline) {
+                    send_control(connection.sender(), CameraControl::RequestKeyframe).await?;
+                    keyframe_retry = Some(Instant::now() + Duration::from_secs(1));
+                }
+                if pending.as_ref().is_some_and(|pending| Instant::now() >= pending.deadline) {
+                    let expired = pending.take().expect("checked pending");
+                    if expired.requires_native_format() {
+                        return Err("Timed out matching the video app’s output format".into());
+                    }
+                    if let Some(error) = expired.restore_reason {
+                        if let Some(reply) = expired.reply {
+                            let _ = reply.send(Err(error.clone()));
+                        }
+                        return Err(format!("profile restore timed out after: {error}"));
+                    }
+                    // A delayed success may arrive after the caller timed out.
+                    // Reassert the old profile with a fresh ID before continuing.
+                    let error = "stream configuration timed out".to_owned();
+                    if let Some(reply) = expired.reply {
+                        let _ = reply.send(Err(error.clone()));
+                    }
+                    pending = Some(PendingConfiguration::send(
+                        connection, &mut request_counter, active, None, Some(error),
+                    ).await?);
                 }
             }
             maybe_command = command_rx.recv(), if pending.is_none() => {
@@ -592,17 +660,9 @@ async fn stream_connection(
                     let _ = command.reply.send(Ok(active));
                     continue;
                 }
-                let request_id = next_request_id(&mut request_counter);
-                send_configuration(connection, request_id, requested).await?;
-                pending = Some(PendingConfiguration {
-                    request_id,
-                    requested,
-                    deadline: Instant::now() + CONFIGURATION_TIMEOUT,
-                    kind: PendingKind::Configure {
-                        prior: active,
-                        reply: Some(command.reply),
-                    },
-                });
+                pending = Some(PendingConfiguration::send(
+                    connection, &mut request_counter, requested, Some(command.reply), None,
+                ).await?);
             }
             maybe_event = decoder.recv() => {
                 let Some(event) = maybe_event else {
@@ -610,16 +670,13 @@ async fn stream_connection(
                 };
                 match event {
                     DecodeEvent::Frame(frame) => {
-                        output.write_frame(&frame, frame.pts_us.saturating_mul(1_000))?;
+                        if pending.as_ref().is_none_or(|p| !p.requires_native_format() && p.restore_reason.is_none()) {
+                            output.write_frame(&frame, frame.pts_us.saturating_mul(1_000))?;
+                            preview.publish(frame);
+                        }
                     }
                     DecodeEvent::RecoveryRequired => {
-                        if !keyframe_request_in_flight {
-                            connection.sender()
-                                .send(Message::CameraControl(CameraControl::RequestKeyframe))
-                                .await
-                                .map_err(|_| "failed to request recovery keyframe".to_owned())?;
-                            keyframe_request_in_flight = true;
-                        }
+                        keyframe_retry.get_or_insert_with(Instant::now);
                     }
                     DecodeEvent::Error(error) => {
                         log::warn!("decoder error: {error}");
@@ -632,26 +689,26 @@ async fn stream_connection(
                 };
                 match message {
                     Message::VideoFrame(frame) => {
-                        if frame.validate_against(active).is_err() {
+                        if pending.as_ref().is_some_and(|p| p.requires_native_format() || p.restore_reason.is_some())
+                            || frame.validate_against(active).is_err()
+                            || (keyframe_retry.is_some() && !frame.is_keyframe) {
                             continue;
                         }
-                        if frame.is_keyframe {
-                            keyframe_request_in_flight = false;
-                        }
-                        if let Err(error) = decoder.try_send(frame) {
-                            if error.into_inner().is_keyframe && !keyframe_request_in_flight {
-                                connection.sender()
-                                    .send(Message::CameraControl(CameraControl::RequestKeyframe))
-                                    .await
-                                    .map_err(|_| "failed to request keyframe after decoder backlog".to_owned())?;
-                                keyframe_request_in_flight = true;
-                            }
+                        let is_keyframe = frame.is_keyframe;
+                        if decoder.try_send(frame).is_err() {
+                            // Losing a reference frame also invalidates delta frames.
+                            keyframe_retry.get_or_insert_with(Instant::now);
+                        } else if is_keyframe {
+                            keyframe_retry = None;
                         }
                     }
                     Message::VideoCapabilitiesUpdate(update) => {
                         if update.validate(active).is_ok() {
                             peer_profiles = update.supported_profiles;
-                            common = common_profiles(&local_profiles, &peer_profiles);
+                            common = common_profiles(&local_profiles, &peer_profiles, required);
+                            if !common.contains(&active) {
+                                continue;
+                            }
                             let _ = status_tx.send(PipelineStatus::connected(
                                 common.clone(),
                                 active,
@@ -660,132 +717,64 @@ async fn stream_connection(
                         }
                     }
                     Message::StreamConfigurationResult(result) => {
-                        if result.request_id == 0 && pending.is_none() {
-                            if let StreamConfigurationOutcome::Applied(applied) = result.result {
-                                if common.contains(&applied) {
-                                    let prior = active;
-                                    let commit_result = match output.commit(&applied) {
-                                        Ok(()) => decoder
-                                            .reset(applied.codec)
-                                            .await
-                                            .map_err(|error| {
-                                                format!("decoder reset failed: {error:?}")
-                                            }),
-                                        Err(error) => Err(error),
-                                    };
-                                    match commit_result {
-                                        Ok(()) => {
-                                            active = applied;
-                                            let _ = status_tx.send(PipelineStatus::connected(
-                                                common.clone(),
-                                                active,
-                                                output.output_format(),
-                                            ));
-                                        }
-                                        Err(error) => {
-                                            let request_id = next_request_id(&mut request_counter);
-                                            send_configuration(connection, request_id, prior).await?;
-                                            pending = Some(PendingConfiguration {
-                                                request_id,
-                                                requested: prior,
-                                                deadline: Instant::now() + CONFIGURATION_TIMEOUT,
-                                                kind: PendingKind::Compensation {
-                                                    prior,
-                                                    error,
-                                                    reply: None,
-                                                },
-                                            });
-                                        }
-                                    }
-                                }
-                            }
+                        // Request 0 denotes an independent phone-side change.
+                        // Ignore stale replies without consuming a newer request.
+                        if result.request_id != pending.as_ref().map_or(0, |p| p.request_id) {
                             continue;
                         }
-                        let Some(current) = pending.take() else {
+                        let current = pending.take();
+                        let native_change = current.as_ref().is_some_and(PendingConfiguration::requires_native_format);
+                        let requested = current.as_ref().map(|p| p.requested);
+                        let (reply, restore_reason) = current
+                            .map(|p| (p.reply, p.restore_reason))
+                            .unwrap_or_default();
+                        let StreamConfigurationOutcome::Applied(applied) = result.result else {
+                            let error = format!("phone rejected stream configuration: {:?}", result.result);
+                            if native_change {
+                                return Err(error);
+                            }
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(error.clone()));
+                            }
+                            if let Some(reason) = restore_reason {
+                                return Err(format!("profile restore failed after {reason}: {error}"));
+                            }
                             continue;
                         };
-                        if result.request_id != current.request_id {
-                            pending = Some(current);
+
+                        let valid = if restore_reason.is_some() {
+                            applied == active
+                        } else {
+                            accepts_applied_profile(&common, requested.unwrap_or(applied), applied)
+                        };
+                        let commit = if valid {
+                            commit_profile(&mut output, &mut decoder, applied).await
+                        } else {
+                            Err(format!("unexpected profile applied by phone: {applied:?}"))
+                        };
+                        if let Err(error) = commit {
+                            if native_change {
+                                return Err(error);
+                            }
+                            if let Some(reason) = restore_reason {
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(Err(error.clone()));
+                                }
+                                return Err(format!("profile restore failed after {reason}: {error}"));
+                            }
+                            pending = Some(PendingConfiguration::send(
+                                connection, &mut request_counter, active, reply, Some(error),
+                            ).await?);
                             continue;
                         }
-                        match current.kind {
-                            PendingKind::Configure { prior, reply } => {
-                                match result.result {
-                                    StreamConfigurationOutcome::Applied(applied)
-                                        if accepts_applied_profile(&common, current.requested, applied) =>
-                                    {
-                                        let commit = output.commit(&applied);
-                                        let reset = if commit.is_ok() {
-                                            decoder.reset(applied.codec).await
-                                                .map_err(|error| format!("decoder reset failed: {error:?}"))
-                                        } else {
-                                            Ok(())
-                                        };
-                                        if let Err(error) = commit.and(reset) {
-                                            let request_id = next_request_id(&mut request_counter);
-                                            send_configuration(connection, request_id, prior).await?;
-                                            pending = Some(PendingConfiguration {
-                                                request_id,
-                                                requested: prior,
-                                                deadline: Instant::now() + CONFIGURATION_TIMEOUT,
-                                                kind: PendingKind::Compensation {
-                                                    prior,
-                                                    error: format!("failed to commit applied output profile: {error}"),
-                                                    reply,
-                                                },
-                                            });
-                                        } else {
-                                            active = applied;
-                                            let _ = status_tx.send(PipelineStatus::connected(
-                                                common.clone(),
-                                                active,
-                                                output.output_format(),
-                                            ));
-                                            if let Some(reply) = reply {
-                                                let _ = reply.send(Ok(applied));
-                                            }
-                                        }
-                                    }
-                                    outcome => {
-                                        if let Some(reply) = reply {
-                                            let _ = reply.send(Err(format!(
-                                                "phone rejected stream configuration: {outcome:?}"
-                                            )));
-                                        }
-                                    }
-                                }
-                            }
-                            PendingKind::Compensation { prior, error, reply } => {
-                                match result.result {
-                                    StreamConfigurationOutcome::Applied(applied) if applied == prior => {
-                                        output.commit(&prior)
-                                            .map_err(|restore| format!(
-                                                "stream compensation output restore failed after {error}: {restore}"
-                                            ))?;
-                                        decoder.reset(prior.codec).await
-                                            .map_err(|restore| format!(
-                                                "stream compensation decoder restore failed after {error}: {restore:?}"
-                                            ))?;
-                                        active = prior;
-                                        let _ = status_tx.send(PipelineStatus::connected(
-                                            common.clone(),
-                                            active,
-                                            output.output_format(),
-                                        ));
-                                        if let Some(reply) = reply {
-                                            let _ = reply.send(Err(error));
-                                        }
-                                    }
-                                    outcome => {
-                                        if let Some(reply) = reply {
-                                            let _ = reply.send(Err(error.clone()));
-                                        }
-                                        return Err(format!(
-                                            "stream compensation failed after {error}: {outcome:?}"
-                                        ));
-                                    }
-                                }
-                            }
+                        preview.clear();
+                        active = applied;
+                        keyframe_retry = None;
+                        let _ = status_tx.send(PipelineStatus::connected(
+                            common.clone(), active, output.output_format(),
+                        ));
+                        if let Some(reply) = reply {
+                            let _ = reply.send(restore_reason.map_or(Ok(active), Err));
                         }
                     }
                     Message::Disconnect(_) => return Ok(StreamExit::PeerDisconnected),
@@ -799,6 +788,308 @@ async fn stream_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::decode::Nv12Frame;
+    use phonecam_protocol::StreamConfigurationResult;
+    use phonecam_transport::{PhoneCamClient, PhoneCamServer};
+
+    #[tokio::test]
+    async fn qr_uses_current_wifi_port_and_clears_it_on_stop() {
+        let manager = PipelineManager::new();
+        assert!(manager.wifi_port().await.is_err());
+        manager.start(9412).await.unwrap();
+        assert_eq!(manager.wifi_port().await, Ok(9412));
+        manager.stop().await.unwrap();
+        assert!(manager.wifi_port().await.is_err());
+    }
+
+    fn handshake(active_profile: Option<StreamProfile>) -> Handshake {
+        Handshake {
+            version: PROTOCOL_VERSION,
+            device_name: "Loopback".to_owned(),
+            supported_profiles: vec![
+                StreamProfile::H264_720P30,
+                StreamProfile {
+                    width: 1920,
+                    height: 1080,
+                    ..StreamProfile::H264_720P30
+                },
+            ],
+            active_profile,
+        }
+    }
+
+    #[derive(Default)]
+    struct TestOutput(Option<NativeOutputFormat>);
+
+    impl FrameOutput for TestOutput {
+        fn required_format(&mut self) -> Result<Option<NativeOutputFormat>, String> {
+            Ok(self.0)
+        }
+
+        fn preflight(&self, _: &StreamProfile) -> Result<(), String> {
+            Ok(())
+        }
+        fn commit(&mut self, profile: &StreamProfile) -> Result<(), String> {
+            if self
+                .0
+                .map_or(*profile == StreamProfile::H264_720P30, |format| {
+                    format.matches(*profile)
+                })
+            {
+                Ok(())
+            } else {
+                Err("output busy".into())
+            }
+        }
+        fn output_format(&self) -> Option<NativeOutputFormat> {
+            None
+        }
+        fn write_frame(&mut self, _: &Nv12Frame, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn matches_the_video_app_format_before_reporting_connected() {
+        let handshake = handshake(None);
+        let expected = handshake.supported_profiles[1];
+        let server = PhoneCamServer::bind("127.0.0.1:0", handshake.clone())
+            .await
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let (desktop, phone) = tokio::join!(
+            server.accept(),
+            PhoneCamClient::connect(
+                addr,
+                Handshake {
+                    active_profile: Some(StreamProfile::H264_720P30),
+                    ..handshake.clone()
+                }
+            )
+        );
+        let mut desktop = desktop.unwrap();
+        let mut phone = phone.unwrap();
+        let output = TestOutput(Some(NativeOutputFormat {
+            width: expected.width,
+            height: expected.height,
+            fps: expected.fps,
+            pixel_format: crate::output::NativePixelFormat::Nv12,
+        }));
+        let (stop, mut shutdown) = watch::channel(false);
+        let (_commands, command_rx) = mpsc::channel(1);
+        let (status_tx, mut status) = watch::channel(PipelineStatus::listening());
+        let receiver = tokio::spawn(async move {
+            stream_connection(
+                &mut desktop,
+                output,
+                handshake.supported_profiles,
+                command_rx,
+                &status_tx,
+                &Preview::default(),
+                &mut shutdown,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let Some(Message::CameraControl(CameraControl::ConfigureStream {
+                request_id,
+                profile,
+            })) = phone.receiver().recv().await
+            else {
+                panic!("expected a profile change")
+            };
+            assert_eq!(profile, expected);
+            assert!(!status.borrow().connected);
+            phone
+                .sender()
+                .send(Message::StreamConfigurationResult(
+                    StreamConfigurationResult {
+                        request_id,
+                        result: StreamConfigurationOutcome::Applied(profile),
+                    },
+                ))
+                .await
+                .unwrap();
+            status.changed().await.unwrap();
+            assert_eq!(status.borrow().active_profile, Some(expected));
+            assert_eq!(status.borrow().supported_profiles, vec![expected]);
+            stop.send(true).unwrap();
+            assert_eq!(receiver.await.unwrap(), Ok(StreamExit::ShutdownRequested));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_commit_restores_camera_before_reply_and_ignores_stale_success() {
+        let original = StreamProfile::H264_720P30;
+        let server = PhoneCamServer::bind("127.0.0.1:0", handshake(None))
+            .await
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let (desktop, phone) = tokio::join!(
+            server.accept(),
+            PhoneCamClient::connect(addr, handshake(Some(original)))
+        );
+        let mut desktop = desktop.unwrap();
+        let mut phone = phone.unwrap();
+        let (stop, mut shutdown) = watch::channel(false);
+        let (commands, command_rx) = mpsc::channel(1);
+        let (status_tx, status) = watch::channel(PipelineStatus::listening());
+        let receiver = tokio::spawn(async move {
+            stream_connection(
+                &mut desktop,
+                TestOutput::default(),
+                handshake(None).supported_profiles,
+                command_rx,
+                &status_tx,
+                &Preview::default(),
+                &mut shutdown,
+            )
+            .await
+        });
+        let (reply, mut result) = oneshot::channel();
+        commands
+            .send(PipelineCommand {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                preference: CodecPreference::H264,
+                reply,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut previous = None;
+            for expected in [1920, 1280] {
+                let Some(Message::CameraControl(CameraControl::ConfigureStream {
+                    request_id,
+                    profile,
+                })) = phone.receiver().recv().await
+                else {
+                    panic!("expected a profile change")
+                };
+                assert_eq!(profile.width, expected);
+                assert!(matches!(
+                    result.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                if let Some(stale) = previous {
+                    phone.sender().send(stale).await.unwrap();
+                }
+                let applied = Message::StreamConfigurationResult(StreamConfigurationResult {
+                    request_id,
+                    result: StreamConfigurationOutcome::Applied(profile),
+                });
+                phone.sender().send(applied.clone()).await.unwrap();
+                previous = Some(applied);
+            }
+            assert_eq!(result.await.unwrap(), Err("output busy".into()));
+            assert_eq!(status.borrow().active_profile, Some(original));
+            stop.send(true).unwrap();
+            assert_eq!(receiver.await.unwrap(), Ok(StreamExit::ShutdownRequested));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn preview_without_driver_delivers_a_real_decoded_frame() {
+        use openh264::{encoder::Encoder, formats::YUVBuffer};
+        let server = PhoneCamServer::bind("127.0.0.1:0", handshake(None))
+            .await
+            .unwrap();
+        let (desktop, phone) = tokio::join!(
+            server.accept(),
+            PhoneCamClient::connect(
+                server.local_addr().unwrap(),
+                handshake(Some(StreamProfile::H264_720P30))
+            )
+        );
+        let mut desktop = desktop.unwrap();
+        let phone = phone.unwrap();
+        let preview = Arc::new(Preview::default());
+        let sink = preview.clone();
+        let (stop, mut shutdown) = watch::channel(false);
+        let (_commands, command_rx) = mpsc::channel(1);
+        let (status_tx, status) = watch::channel(PipelineStatus::listening());
+        let receiver = tokio::spawn(async move {
+            stream_connection(
+                &mut desktop,
+                None::<OutputDevice>,
+                handshake(None).supported_profiles,
+                command_rx,
+                &status_tx,
+                &sink,
+                &mut shutdown,
+            )
+            .await
+        });
+        let data = Encoder::new()
+            .unwrap()
+            .encode(&YUVBuffer::new(1280, 720))
+            .unwrap()
+            .to_vec();
+        phone
+            .sender()
+            .send(Message::VideoFrame(phonecam_protocol::VideoFrame {
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                pts_us: 1,
+                is_keyframe: true,
+                data: data.into(),
+            }))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let jpeg = preview.take_jpeg().await.unwrap();
+                if !jpeg.is_empty() {
+                    assert!(jpeg.starts_with(&[0xff, 0xd8]));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(status.borrow().connected);
+        assert_eq!(status.borrow().output_format, None);
+        stop.send(true).unwrap();
+        assert_eq!(receiver.await.unwrap(), Ok(StreamExit::ShutdownRequested));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a phone and an explicit PHONECAM_TEST_RECEIVER selection"]
+    async fn phone_to_desktop_preview() {
+        let target = std::env::var("PHONECAM_TEST_RECEIVER").expect("choose usb, ios, adb or wifi");
+        let mode = ReceiverMode::parse(&target, DEFAULT_LISTEN_PORT).unwrap();
+        let manager = PipelineManager::new();
+        manager.start_with_mode(mode).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let status = manager.status().await;
+                if let Some(error) = status.last_error {
+                    return Err(error);
+                }
+                if status.connected {
+                    let bytes = manager.preview_frame().await?;
+                    if bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]) {
+                        return Ok((status.active_profile, bytes.len()));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        manager.stop().await.unwrap();
+        assert!(manager.preview_frame().await.unwrap().is_empty());
+        let (profile, size) = result.expect("pairing timed out").unwrap();
+        eprintln!("Decoded {profile:?} into a {size}-byte preview");
+        assert!(profile.is_some());
+    }
 
     #[test]
     fn default_status_and_port_are_stable() {

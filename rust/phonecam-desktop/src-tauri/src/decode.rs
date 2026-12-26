@@ -81,14 +81,28 @@ impl DecodeWorker {
     }
 
     pub async fn reset(&mut self, codec: VideoCodec) -> Result<(), DecodeError> {
-        let (acknowledgement, received) = oneshot::channel();
+        let (acknowledgement, mut received) = oneshot::channel();
         self.control_tx
             .send(DecodeControl::Reset {
                 codec,
                 acknowledgement,
             })
             .map_err(|_| DecodeError::WorkerStopped)?;
-        received.await.map_err(|_| DecodeError::WorkerStopped)??;
+        // The decoder can be blocked publishing the last event for the old
+        // profile. Keep consuming it until the reset has actually run.
+        loop {
+            tokio::select! {
+                result = &mut received => {
+                    result.map_err(|_| DecodeError::WorkerStopped)??;
+                    break;
+                }
+                event = self.event_rx.recv() => {
+                    if event.is_none() {
+                        return Err(DecodeError::WorkerStopped);
+                    }
+                }
+            }
+        }
         while self.event_rx.try_recv().is_ok() {}
         Ok(())
     }
@@ -239,12 +253,23 @@ fn decoder_thread(
                     }
                     continue;
                 }
-                let result = catch_unwind(AssertUnwindSafe(|| match codec {
-                    VideoCodec::H264 => h264.decode(&frame),
-                    VideoCodec::Hevc => hevc.decode(&frame),
-                }));
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let frames = match codec {
+                        VideoCodec::H264 => h264.decode(&frame),
+                        VideoCodec::Hevc => hevc.decode(&frame),
+                    }?;
+                    if frames.iter().any(|decoded| {
+                        decoded.width != u32::from(frame.width)
+                            || decoded.height != u32::from(frame.height)
+                    }) {
+                        return Err(DecodeError::DecodeFailed(
+                            "decoded dimensions differ from the advertised frame".to_owned(),
+                        ));
+                    }
+                    Ok(frames)
+                })).unwrap_or_else(|_| Err(DecodeError::DecodeFailed("decoder panicked".to_owned())));
                 match result {
-                    Ok(Ok(frames)) => {
+                    Ok(frames) => {
                         if frame.is_keyframe {
                             waiting_for_idr = false;
                         }
@@ -254,7 +279,7 @@ fn decoder_thread(
                             }
                         }
                     }
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         let message = format!("{error:?}");
                         waiting_for_idr = true;
                         match codec {
@@ -268,24 +293,6 @@ fn decoder_thread(
                         }
                         if event_tx.blocking_send(DecodeEvent::Error(message)).is_err()
                             || event_tx.blocking_send(DecodeEvent::RecoveryRequired).is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(_) => {
-                        waiting_for_idr = true;
-                        match codec {
-                            VideoCodec::H264 => {
-                                let Ok(recreated) = H264Backend::new() else {
-                                    return;
-                                };
-                                h264 = recreated;
-                            }
-                            VideoCodec::Hevc => hevc = HevcBackend::new(),
-                        }
-                        if event_tx
-                            .blocking_send(DecodeEvent::Error("decoder panicked".to_owned()))
-                            .is_err()
                         {
                             return;
                         }
@@ -543,6 +550,42 @@ mod tests {
         assert_eq!((frame.width, frame.height), (64, 64));
         assert_eq!(frame.y_plane.len(), 64 * 64);
         assert_eq!(frame.uv_plane.len(), 64 * 64 / 2);
+    }
+
+    #[tokio::test]
+    async fn reset_unblocks_decoder_with_a_full_event_queue() {
+        let mut worker = DecodeWorker::new().unwrap();
+        let frame = h264_frame(false);
+        // Before the first IDR each packet produces one recovery event.
+        // Leave the worker blocked on the event following the full queue.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..=EVENT_QUEUE_CAPACITY {
+                worker.try_send(frame.clone()).unwrap();
+                while !worker.frame_tx.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            worker.reset(VideoCodec::H264).await.unwrap();
+        })
+        .await
+        .expect("reset must drain the queue while waiting for the worker");
+        assert!(worker.event_rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wrong_decoded_dimensions_trigger_recovery_before_output() {
+        let mut worker = DecodeWorker::new().unwrap();
+        let mut frame = h264_frame(true);
+        frame.width = 1280;
+        worker.try_send(frame).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(matches!(worker.recv().await, Some(DecodeEvent::Error(_))));
+            assert_eq!(worker.recv().await, Some(DecodeEvent::RecoveryRequired));
+            worker.try_send(h264_frame(true)).unwrap();
+            assert!(matches!(worker.recv().await, Some(DecodeEvent::Frame(_))));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

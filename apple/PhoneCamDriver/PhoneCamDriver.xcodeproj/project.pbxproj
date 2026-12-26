@@ -12,6 +12,7 @@
 		5A1000010000000000000003 /* StreamSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1001010000000000000003 /* StreamSource.swift */; };
 		5A1000010000000000000004 /* IPCReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1001010000000000000004 /* IPCReceiver.swift */; };
 		5A1000010000000000000009 /* FrameBufferQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1001010000000000000008 /* FrameBufferQueue.swift */; };
+		5A1000010000000000000010 /* FramePacketReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1001010000000000000009 /* FramePacketReader.swift */; };
 		5A1000010000000000000005 /* CoreMediaIO.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5A1002010000000000000001 /* CoreMediaIO.framework */; };
 		5A1000010000000000000006 /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5A1002010000000000000002 /* CoreMedia.framework */; };
 		5A1000010000000000000007 /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5A1002010000000000000003 /* CoreVideo.framework */; };
@@ -28,6 +29,7 @@
 		5A1001010000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		5A1001010000000000000007 /* PhoneCamDriver.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PhoneCamDriver.entitlements; sourceTree = "<group>"; };
 		5A1001010000000000000008 /* FrameBufferQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameBufferQueue.swift; sourceTree = "<group>"; };
+		5A1001010000000000000009 /* FramePacketReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FramePacketReader.swift; sourceTree = "<group>"; };
 		5A1002010000000000000001 /* CoreMediaIO.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMediaIO.framework; path = System/Library/Frameworks/CoreMediaIO.framework; sourceTree = SDKROOT; };
 		5A1002010000000000000002 /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
 		5A1002010000000000000003 /* CoreVideo.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreVideo.framework; path = System/Library/Frameworks/CoreVideo.framework; sourceTree = SDKROOT; };
@@ -85,6 +87,7 @@
 				5A1001010000000000000003 /* StreamSource.swift */,
 				5A1001010000000000000004 /* IPCReceiver.swift */,
 				5A1001010000000000000008 /* FrameBufferQueue.swift */,
+				5A1001010000000000000009 /* FramePacketReader.swift */,
 				5A1001010000000000000005 /* SystemExtensionLifecycle.swift */,
 				5A1001010000000000000006 /* Info.plist */,
 				5A1001010000000000000007 /* PhoneCamDriver.entitlements */,
@@ -165,6 +168,7 @@
 				5A1000010000000000000003 /* StreamSource.swift in Sources */,
 				5A1000010000000000000004 /* IPCReceiver.swift in Sources */,
 				5A1000010000000000000009 /* FrameBufferQueue.swift in Sources */,
+				5A1000010000000000000010 /* FramePacketReader.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

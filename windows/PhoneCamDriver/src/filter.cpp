@@ -141,11 +141,6 @@ PhoneCamFilter::~PhoneCamFilter() {
         reference_clock_ = nullptr;
     }
 
-    if (filter_graph_ != nullptr) {
-        filter_graph_->Release();
-        filter_graph_ = nullptr;
-    }
-
     PhoneCamModuleRelease();
 }
 
@@ -347,15 +342,8 @@ STDMETHODIMP PhoneCamFilter::QueryFilterInfo(FILTER_INFO* filter_info) {
 STDMETHODIMP PhoneCamFilter::JoinFilterGraph(IFilterGraph* graph, LPCWSTR name) {
     std::lock_guard<std::mutex> guard(lock_);
 
-    if (filter_graph_ != nullptr) {
-        filter_graph_->Release();
-        filter_graph_ = nullptr;
-    }
-
-    if (graph != nullptr) {
-        graph->AddRef();
-        filter_graph_ = graph;
-    }
+    // The graph owns its filters and clears this borrowed pointer on removal.
+    filter_graph_ = graph;
 
     if (name != nullptr && name[0] != L'\0') {
         lstrcpynW(filter_name_, name, static_cast<int>(sizeof(filter_name_) / sizeof(filter_name_[0])));

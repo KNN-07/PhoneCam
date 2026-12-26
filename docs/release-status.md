@@ -1,33 +1,26 @@
 # Release status
 
-Snapshot: 2026-08-30
+PhoneCam is a **developer preview** distributed from source. You can pair a phone and use the desktop preview without installing a virtual camera. Sending frames to other applications requires [native output setup](getting-started.md#prepare-your-computer).
 
-PhoneCam is at **core MVP implementation complete / native packaging and hardware qualification pending**. The earlier project plan marked hardware and CI outcomes complete without evidence; those checkboxes have been reopened.
+## Local verification on 2026-12-26
 
-## Verified in this workspace
-
-| Gate | Result |
+| Area | Evidence |
 | --- | --- |
-| Rust formatting | Pass: `cargo fmt --all --check` |
-| Rust linting | Pass: `cargo clippy --workspace --all-targets --locked -- -D warnings` |
-| Rust tests | Pass: 43 unit/integration tests plus doc tests |
-| Linux desktop compile | Pass: Tauri debug application build without bundling |
-| Desktop frontend | Pass: Vite production build and 3 Playwright flows |
-| JavaScript dependency audit | Pass: 0 known vulnerabilities reported by npm |
-| Android | Pass: Rust core for arm64-v8a, armeabi-v7a, and x86_64; Kotlin; unit tests; debug APK |
-| iOS Rust core | Pass: cross-target `cargo check` for `aarch64-apple-ios-sim` |
+| Rust | Workspace formatting, Clippy with warnings denied, and 101 automated tests passed. The manual preview test ran separately. |
+| Desktop | Production frontend and integrated Linux Tauri debug builds passed. The npm audit reported zero vulnerabilities. |
+| Interface | 49 Chromium product tests and seven screenshot cases passed with a simulated Tauri bridge. |
+| Android | All 22 JVM tests passed. The debug APK built for arm64-v8a, armeabi-v7a, and x86_64. Lint reported no errors and 20 warnings. |
+| Android emulator | Verified camera permission recovery, QR scanner return, rotation, loss of connection, and the explicit ADB fallback. The Rust receiver generated a JPEG preview from 720p H.264. A separate capture run decoded 780 frames across a switch to 480p and the front camera. |
+| Direct USB | Mock Android bulk transfers, Android relay tests, simulated usbmuxd replies, and Rust loopback listener tests passed. Physical Android accessory mode and iPhone cable pairing remain unverified. |
+| Apple | The Rust core passed a cross-target check for the Apple Silicon iOS simulator. Swift syntax checks, portable profile and packet tests, and the camera extension frame parser ran on Linux. These checks do not compile Apple SDK interfaces. |
+| Windows | The DirectShow DLL cross-compiled, three native tests ran under Wine, and a Rust-to-C++ 4K pipe transfer passed. Windows camera registration and application compatibility remain unverified. |
 
-## Native or external gates still required
+The desktop preview requests the latest decoded frame at up to 10 fps, scaled to at most 640 pixels wide. Camera output keeps its negotiated format. The README screenshots illustrate the interface and do not measure throughput or latency.
 
-- Rerun the GitHub Actions matrix from these changes; no remote push or CI run was performed during this workspace pass.
-- Build the iOS application and CMIO extension with Xcode on macOS.
-- Build and register the DirectShow DLL on Windows.
-- Sign, embed, and activate the macOS Camera System Extension with an Apple team and App Group profile.
-- Exercise Android and iOS hardware encoders against Linux, macOS, and Windows receivers.
-- Confirm 480p/720p/1080p and 15/30/60 FPS in OBS, FaceTime/Photo Booth, and a V4L2 consumer.
-- Measure real Wi-Fi and Android USB end-to-end latency; source-level benchmarks are not a substitute for camera-to-consumer timing.
-- Create signed release artifacts only after the native matrix and hardware checks pass.
+## Release checks still needed
 
-## Release claim boundary
-
-Passing local tests proves the protocol, decoder, conversion, controls, Android build, frontend flows, and Linux compilation. It does not prove operating-system driver installation, camera enumeration, hardware encoding behavior, or production latency. Until the native gates above are recorded, releases should remain pre-release builds.
+- Run the [CI matrix](../.github/workflows/ci.yml) on the final revision. Verify the iOS app and tests with Xcode and the DirectShow build with Visual Studio.
+- Test Android Open Accessory and iPhone USB on each desktop OS with developer settings off. Include permission denial, reconnects, multiple devices, and an unplug during video. Use a distribution-signed iOS build for this test.
+- Sign, embed, and activate the macOS camera extension. Register the Windows filter and load a Linux V4L2 loopback device.
+- Exercise hardware encoders, camera changes, and format negotiation in real video applications. Measure camera-to-consumer latency and frame pacing on Wi-Fi and USB.
+- Keep [releases](../.github/workflows/release.yml) as draft pre-releases until the native checks and signed packaging are complete.

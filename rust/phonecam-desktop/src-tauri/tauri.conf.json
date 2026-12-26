@@ -12,8 +12,12 @@
     "windows": [
       {
         "title": "PhoneCam",
-        "width": 800,
-        "height": 600
+        "width": 980,
+        "height": 700,
+        "minWidth": 760,
+        "minHeight": 600,
+        "backgroundColor": "#101415",
+        "theme": "Dark"
       }
     ],
     "security": {
@@ -24,7 +28,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": ["icons/icon.png"],
+    "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"],
     "macOS": {
       "minimumSystemVersion": "12.3",
       "entitlements": "./Entitlements.plist",

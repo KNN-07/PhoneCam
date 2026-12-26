@@ -11,6 +11,10 @@ pub mod convert;
 pub mod decode;
 mod output;
 pub mod pipeline;
+mod preview;
+mod receiver;
+mod usb_android;
+mod usb_ios;
 
 #[cfg(target_os = "macos")]
 pub mod driver_macos;
@@ -33,87 +37,51 @@ fn desktop_device_name() -> String {
         .unwrap_or_else(|| DEFAULT_QR_DEVICE_NAME.to_string())
 }
 
-fn local_interface_ips() -> Result<Vec<IpAddr>, String> {
-    let mut ips: Vec<IpAddr> = list_afinet_netifas()
-        .map_err(|err| format!("failed to list local network interfaces: {err}"))?
-        .into_iter()
-        .map(|(_, ip)| ip)
-        .filter(|ip| !ip.is_loopback())
+fn pairing_addresses(ips: impl Iterator<Item = IpAddr>, primary: Option<IpAddr>) -> Vec<IpAddr> {
+    // The receiver binds IPv4. Prefer the default route over a container
+    // bridge or a VPN selected by lexical address order.
+    let mut addresses: Vec<_> = ips
+        .filter(|ip| {
+            ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast()
+        })
         .collect();
-
-    ips.sort_unstable_by(|a, b| {
-        let a_family = if a.is_ipv4() { 0 } else { 1 };
-        let b_family = if b.is_ipv4() { 0 } else { 1 };
-        a_family
-            .cmp(&b_family)
-            .then_with(|| a.to_string().cmp(&b.to_string()))
-    });
-    ips.dedup();
-
-    if ips.is_empty() {
-        return Err("no non-loopback local network interface detected".to_string());
-    }
-
-    Ok(ips)
+    addresses.sort_unstable_by_key(|ip| (Some(*ip) != primary, *ip));
+    addresses.dedup();
+    addresses
 }
 
-fn qr_connection_uris() -> Result<Vec<String>, String> {
+fn qr_connection_uris(port: u16) -> Result<Vec<String>, String> {
     let device_name = desktop_device_name();
-    let uris = local_interface_ips()?
+    let interfaces = list_afinet_netifas()
+        .map_err(|err| format!("failed to list local network interfaces: {err}"))?;
+    let ips = pairing_addresses(
+        interfaces.into_iter().map(|(_, ip)| ip),
+        local_ip_address::local_ip().ok(),
+    );
+    if ips.is_empty() {
+        return Err("no local IPv4 network interface detected".to_owned());
+    }
+    Ok(ips
         .into_iter()
-        .map(|ip| format_qr_code_uri(ip, pipeline::DEFAULT_LISTEN_PORT, &device_name))
-        .collect();
-
-    Ok(uris)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ConnectionTarget {
-    Wifi,
-    Usb { serial: Option<String> },
-}
-
-fn connection_target_from_input(ip: &str) -> ConnectionTarget {
-    let trimmed = ip.trim();
-
-    let serial = trimmed
-        .strip_prefix("usb:")
-        .or_else(|| trimmed.strip_prefix("adb:"))
-        .or_else(|| trimmed.strip_prefix("usb://"))
-        .or_else(|| trimmed.strip_prefix("adb://"))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
-
-    if serial.is_some() {
-        return ConnectionTarget::Usb { serial };
-    }
-
-    if trimmed.eq_ignore_ascii_case("usb")
-        || trimmed.eq_ignore_ascii_case("adb")
-        || trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed == "127.0.0.1"
-    {
-        return ConnectionTarget::Usb { serial: None };
-    }
-
-    ConnectionTarget::Wifi
+        .map(|ip| format_qr_code_uri(ip, port, &device_name))
+        .collect())
 }
 
 #[tauri::command]
 async fn connect(state: State<'_, AppState>, ip: String, port: u16) -> Result<(), String> {
-    let listen_port = if port == 0 {
-        pipeline::DEFAULT_LISTEN_PORT
-    } else {
-        port
-    };
+    state
+        .pipeline
+        .start_with_mode(receiver::ReceiverMode::parse(&ip, port)?)
+        .await
+}
 
-    state.pipeline.stop().await?;
-
-    match connection_target_from_input(&ip) {
-        ConnectionTarget::Wifi => state.pipeline.start(listen_port).await,
-        ConnectionTarget::Usb { serial } => state.pipeline.start_usb(listen_port, serial).await,
-    }
+#[tauri::command]
+async fn get_preview_frame(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
+    state
+        .pipeline
+        .preview_frame()
+        .await
+        .map(tauri::ipc::Response::new)
 }
 
 #[tauri::command]
@@ -162,33 +130,14 @@ fn validate_stream_configuration(width: u16, height: u16, fps: u8) -> Result<(),
     Ok(())
 }
 
-#[derive(serde::Serialize)]
-pub struct Status {
-    pub connected: bool,
-    pub state: String,
-    pub last_error: Option<String>,
-    pub supported_profiles: Vec<StreamProfile>,
-    pub active_profile: Option<StreamProfile>,
-    pub output_format: Option<output::NativeOutputFormat>,
+#[tauri::command]
+async fn get_status(state: State<'_, AppState>) -> Result<pipeline::PipelineStatus, String> {
+    Ok(state.pipeline.status().await)
 }
 
 #[tauri::command]
-async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
-    let pipeline_status = state.pipeline.status().await;
-
-    Ok(Status {
-        connected: pipeline_status.connected,
-        state: pipeline_status.state,
-        last_error: pipeline_status.last_error,
-        supported_profiles: pipeline_status.supported_profiles,
-        active_profile: pipeline_status.active_profile,
-        output_format: pipeline_status.output_format,
-    })
-}
-
-#[tauri::command]
-fn generate_qr_code() -> Result<String, String> {
-    let uris = qr_connection_uris()?;
+async fn generate_qr_code(state: State<'_, AppState>) -> Result<String, String> {
+    let uris = get_qr_connection_uris(state).await?;
     let primary_uri = uris
         .first()
         .ok_or_else(|| "no QR connection URI available".to_string())?;
@@ -203,8 +152,8 @@ fn generate_qr_code() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_qr_connection_uris() -> Result<Vec<String>, String> {
-    qr_connection_uris()
+async fn get_qr_connection_uris(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    qr_connection_uris(state.pipeline.wifi_port().await?)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -213,16 +162,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(move |app| {
-            let pipeline_for_start = pipeline.clone();
-            tokio::spawn(async move {
-                if let Err(err) = pipeline_for_start
-                    .start(pipeline::DEFAULT_LISTEN_PORT)
-                    .await
-                {
-                    log::error!("failed to start streaming pipeline: {err}");
-                }
-            });
-
+            tauri::async_runtime::block_on(pipeline.start(pipeline::DEFAULT_LISTEN_PORT))
+                .map_err(std::io::Error::other)?;
             app.manage(AppState {
                 pipeline: pipeline.clone(),
             });
@@ -234,11 +175,20 @@ pub fn run() {
             switch_camera,
             configure_stream,
             get_status,
+            get_preview_frame,
             generate_qr_code,
             get_qr_connection_uris
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error building PhoneCam")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app.state::<AppState>();
+                if let Err(error) = tauri::async_runtime::block_on(state.pipeline.stop()) {
+                    log::warn!("failed to stop receiver on exit: {error}");
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -246,7 +196,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stream_configuration_only_accepts_v1_presets() {
+    fn pairing_only_offers_reachable_address_families_and_prefers_default_route() {
+        let primary = "192.0.2.7".parse().unwrap();
+        let ips = [
+            "127.0.0.1",
+            "0.0.0.0",
+            "::1",
+            "2001:db8::1",
+            "172.17.0.1",
+            "192.0.2.7",
+            "172.17.0.1",
+        ];
+        assert_eq!(
+            pairing_addresses(ips.iter().map(|ip| ip.parse().unwrap()), Some(primary)),
+            vec![primary, "172.17.0.1".parse().unwrap()]
+        );
+    }
+
+    #[test]
+    fn stream_configuration_only_accepts_supported_presets() {
         assert!(validate_stream_configuration(640, 480, 15).is_ok());
         assert!(validate_stream_configuration(1280, 720, 30).is_ok());
         assert!(validate_stream_configuration(1920, 1080, 60).is_ok());

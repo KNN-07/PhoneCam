@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PhoneCam</string>
+
+    <string name="camera_preview">Camera preview</string>
+    <string name="camera_facts">%1$s · %2$dp · %3$d\u00A0fps</string>
+    <string name="camera_facts_spoken">%1$s, %2$dp, %3$d frames per second</string>
+    <string name="camera_back">Back</string>
+    <string name="camera_front">Front</string>
+    <string name="camera_back_spoken">Back camera</string>
+    <string name="camera_front_spoken">Front camera</string>
+
+    <string name="status_not_connected">Not connected</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_lost">Connection lost</string>
+    <string name="status_failed">Couldn’t connect</string>
+
+    <string name="detail_pick_desktop">Open PhoneCam on your computer, then connect this phone to it.</string>
+    <string name="detail_connecting">Trying %1$s.</string>
+    <string name="detail_connected">Linked to %1$s.</string>
+    <string name="detail_hold_sideways">Hold the phone sideways, top edge to the left, for an upright picture.</string>
+    <string name="detail_waiting_for_camera">Will connect to %1$s once the camera is running.</string>
+    <string name="detail_lost">The link to %1$s closed. Check that its receiver is running, then reconnect.</string>
+    <string name="detail_failed_network">No answer from %1$s. Check that its receiver is running and both devices are on the same network.</string>
+    <string name="detail_failed_usb">Choose Android USB in PhoneCam on your computer and connect a USB data cable. Then try again.</string>
+    <string name="detail_usb_denied">Allow PhoneCam to use this USB accessory when Android asks, or connect over Wi-Fi.</string>
+    <string name="detail_usb_detached">USB disconnected. Reconnect the cable and try again.</string>
+    <string name="detail_failed_adb">No answer over ADB. Check that USB debugging is authorized and Android ADB is selected on your computer.</string>
+
+    <string name="action_scan">Scan QR code</string>
+    <string name="action_find">Find on Wi-Fi</string>
+    <string name="action_finding">Searching…</string>
+    <string name="action_usb">Connect via USB</string>
+    <string name="action_retry_usb">Try Android USB</string>
+    <string name="action_adb">Use Android ADB (requires USB debugging)</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_reconnect">Reconnect</string>
+    <string name="action_try_again">Try again</string>
+    <string name="action_change_desktop">Use another computer</string>
+    <string name="action_keep_desktop">Keep this computer</string>
+
+    <string name="target_usb">USB</string>
+    <string name="target_adb">Android ADB</string>
+    <string name="target_address">%1$s, port %2$d</string>
+    <string name="discovery_empty">No computers found. Check that both devices are on the same network, or scan the QR code.</string>
+    <plurals name="discovery_found">
+        <item quantity="one">%1$d computer found</item>
+        <item quantity="other">%1$d computers found</item>
+    </plurals>
+    <string name="desktop_row_action">connect</string>
+
+    <string name="camera_starting">Starting camera…</string>
+    <string name="camera_permission_title">Camera access is off</string>
+    <string name="camera_permission_body">PhoneCam needs the camera to show a preview and send video to your computer.</string>
+    <string name="camera_permission_blocked_body">Turn on Camera for PhoneCam in Settings, then come back here.</string>
+    <string name="camera_failed_title">Camera isn’t running</string>
+    <string name="camera_failed_body">Another app may be using it. Close that app, then restart the camera.</string>
+    <string name="action_allow_camera">Allow camera</string>
+    <string name="action_open_settings">Open settings</string>
+    <string name="action_restart_camera">Restart camera</string>
+
+    <string name="scan_title">Scan QR code</string>
+    <string name="scan_hint">Point the camera at the code shown by PhoneCam on your computer.</string>
+    <string name="scan_wrong_code">That code isn’t from PhoneCam. Use the one shown in the desktop app.</string>
+    <string name="scan_permission_body">PhoneCam needs the camera to read the QR code.</string>
+    <string name="scan_failed_title">Scanner couldn’t start</string>
+    <string name="scan_close">Close scanner</string>
+    <string name="action_cancel">Cancel</string>
+</resources>

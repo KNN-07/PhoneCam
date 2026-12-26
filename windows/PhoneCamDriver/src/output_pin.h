@@ -93,7 +93,6 @@ class PhoneCamOutputPin final : public IPin,
     static void FreeMediaType(AM_MEDIA_TYPE* media_type);
     static HRESULT CopyMediaType(AM_MEDIA_TYPE* destination, const AM_MEDIA_TYPE* source);
 
-    std::atomic<ULONG> ref_count_;
     PhoneCamFilter* filter_;
 
     mutable std::mutex lock_;
@@ -103,14 +102,13 @@ class PhoneCamOutputPin final : public IPin,
     AM_MEDIA_TYPE connected_media_type_;
     bool has_connected_media_type_;
     StreamFormat current_format_;
+    bool explicit_format_ = false;
 
     FrameReceiver frame_receiver_;
     std::thread streaming_thread_;
     std::atomic<bool> streaming_;
     std::atomic<bool> stop_requested_;
-    PhoneCamFrame last_frame_;
-    bool has_last_frame_;
-    REFERENCE_TIME next_sample_time_;
+    REFERENCE_TIME stream_start_;
 };
 
 #else

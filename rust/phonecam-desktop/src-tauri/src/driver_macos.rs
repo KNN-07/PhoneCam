@@ -18,12 +18,16 @@ const FRAME_HEADER_SIZE: usize = 16;
 #[cfg(target_os = "macos")]
 pub struct MacOsDriver {
     stream: Option<UnixStream>,
+    format_event: Option<[u8; 16]>,
 }
 
 #[cfg(target_os = "macos")]
 impl MacOsDriver {
     pub fn new() -> Self {
-        Self { stream: None }
+        Self {
+            stream: None,
+            format_event: None,
+        }
     }
 
     pub fn connect(&mut self) -> io::Result<()> {
@@ -42,6 +46,8 @@ impl MacOsDriver {
             )
         })?;
 
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
         self.stream = Some(stream);
 
         Ok(())
@@ -77,10 +83,13 @@ impl MacOsDriver {
         header[4..8].copy_from_slice(&height.to_le_bytes());
         header[8..16].copy_from_slice(&timestamp_ns.to_le_bytes());
 
-        stream.write_all(&header)?;
-        stream.write_all(nv12_data)?;
-
-        Ok(())
+        let result = stream
+            .write_all(&header)
+            .and_then(|()| stream.write_all(nv12_data));
+        if result.is_err() {
+            self.disconnect();
+        }
+        result
     }
 
     pub fn read_format_event(&mut self) -> io::Result<[u8; 16]> {
@@ -90,17 +99,57 @@ impl MacOsDriver {
                 "CMIO extension IPC socket is not connected",
             )
         })?;
-        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-        let mut event = [0u8; 16];
-        let result = stream.read_exact(&mut event);
-        let reset_result = stream.set_read_timeout(None);
-        result.and(reset_result)?;
-        Ok(event)
+        match latest_format_event(stream, self.format_event) {
+            Ok(event) => {
+                self.format_event = Some(event);
+                Ok(event)
+            }
+            Err(error) => {
+                self.disconnect();
+                Err(error)
+            }
+        }
     }
 
     pub fn disconnect(&mut self) {
+        self.format_event = None;
         if let Some(stream) = self.stream.take() {
             let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+// The extension sends PCFM on connection and format changes only. Drain
+// queued updates before committing and reuse the last one for codec changes.
+#[cfg(target_os = "macos")]
+fn latest_format_event(stream: &mut UnixStream, cached: Option<[u8; 16]>) -> io::Result<[u8; 16]> {
+    let mut latest = match cached {
+        Some(event) => event,
+        None => {
+            let mut event = [0; 16];
+            stream.read_exact(&mut event)?;
+            event
+        }
+    };
+    loop {
+        let mut next = [0; 16];
+        stream.set_nonblocking(true)?;
+        let result = stream.read(&mut next);
+        stream.set_nonblocking(false)?;
+        match result {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(latest),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "CMIO socket closed",
+                ))
+            }
+            Ok(count) => {
+                stream.read_exact(&mut next[count..])?;
+                latest = next;
+            }
         }
     }
 }
@@ -114,7 +163,7 @@ fn expected_nv12_payload_len(width: u32, height: u32) -> io::Result<usize> {
         ));
     }
 
-    if width % 2 != 0 || height % 2 != 0 {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "NV12 frame dimensions must be even",
@@ -312,4 +361,28 @@ extern "C" {
     fn objc_msgSend();
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_events_drain_to_latest_and_survive_codec_changes() {
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        sender.write_all(&[1; 16]).unwrap();
+        sender.write_all(&[2; 16]).unwrap();
+        let latest = latest_format_event(&mut receiver, None).unwrap();
+        assert_eq!(latest, [2; 16]);
+        assert_eq!(
+            latest_format_event(&mut receiver, Some(latest)).unwrap(),
+            latest
+        );
+        sender.write_all(&[3; 8]).unwrap();
+        drop(sender);
+        assert!(latest_format_event(&mut receiver, Some(latest)).is_err());
+    }
 }

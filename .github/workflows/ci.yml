@@ -74,7 +74,7 @@ jobs:
           cmake -S windows/PhoneCamDriver -B build/windows-driver -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build/windows-driver
 
-      - name: Test Windows virtual camera formats
+      - name: Test Windows virtual camera driver
         if: runner.os == 'Windows'
         run: ctest --test-dir build/windows-driver --output-on-failure
 
@@ -142,6 +142,8 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Test product flows
+        env:
+          PHONECAM_SCREENSHOTS: ${{ runner.temp }}/phonecam-screenshots
         run: npm test
 
       - name: Build integrated desktop app
@@ -245,6 +247,12 @@ jobs:
 
       - name: Build the iOS Rust XCFramework and Swift bindings
         run: bash ios/build-xcframework.sh
+
+      - name: Test macOS camera frame parsing
+        run: |
+          swiftc apple/PhoneCamDriver/PhoneCamDriver/FramePacketReader.swift \
+            apple/PhoneCamDriver/tests/main.swift -o "$RUNNER_TEMP/frame-parser-test"
+          "$RUNNER_TEMP/frame-parser-test"
 
       - name: Test iOS profile and packet contracts
         run: |

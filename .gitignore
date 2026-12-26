@@ -33,6 +33,7 @@ android/local.properties
 
 # iOS / Xcode
 ios/build/
+ios/PhoneCam/PhoneCamRust.xcframework/
 ios/DerivedData/
 ios/**/*.xcuserdata/
 *.xcworkspace/xcuserdata/
@@ -43,3 +44,4 @@ ios/**/*.xcuserdata/
 
 # Test results
 rust/phonecam-desktop/test-results/
+rust/phonecam-desktop/playwright-report/

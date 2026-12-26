@@ -107,13 +107,20 @@ final class CameraController: NSObject, ObservableObject {
         activeCameraPosition == .front
     }
 
-    var onSampleBuffer: ((CMSampleBuffer) -> Void)?
+    private var sampleHandler: ((CMSampleBuffer) -> Void)?
+    var onSampleBuffer: ((CMSampleBuffer) -> Void)? {
+        get { outputQueue.sync { sampleHandler } }
+        set { outputQueue.sync { sampleHandler = newValue } }
+    }
+    private var configurationID: UInt64 = 0
+    private var wantsRunning = false
 
     private let sessionQueue = DispatchQueue(label: "com.phonecam.ios.camera.session")
     private let outputQueue = DispatchQueue(label: "com.phonecam.ios.camera.output")
     private let videoOutput = AVCaptureVideoDataOutput()
 
     private var isConfigured = false
+    private var configuredPosition: AVCaptureDevice.Position?
     private var configuredResolution: CaptureResolution = .p720
     private var configuredFps: Int32 = 30
     private var notificationTokens: [NSObjectProtocol] = []
@@ -127,252 +134,159 @@ final class CameraController: NSObject, ObservableObject {
         fps: Int32,
         completion: @escaping (Bool) -> Void
     ) {
-        let status = AVCaptureDevice.authorizationStatus(for: .video)
-        DispatchQueue.main.async {
-            self.authorizationStatus = status
-        }
-
-        switch status {
-        case .authorized:
-            configureSession(for: resolution, fps: fps, completion: completion)
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                guard let self else {
-                    DispatchQueue.main.async { completion(false) }
-                    return
-                }
-
-                let updatedStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        configurationID &+= 1
+        let request = configurationID
+        let configure = { [weak self] in
+            guard let self, self.configurationID == request else { return }
+            self.authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            guard self.authorizationStatus == .authorized else {
+                completion(false)
+                return
+            }
+            self.sessionQueue.async {
+                let configured = self.configureSession(for: resolution, fps: fps)
+                let position = self.currentInput?.device.position
                 DispatchQueue.main.async {
-                    self.authorizationStatus = updatedStatus
+                    guard self.configurationID == request else { return }
+                    if let position { self.activeCameraPosition = position }
+                    completion(configured)
                 }
-
-                guard granted else {
-                    DispatchQueue.main.async { completion(false) }
-                    return
-                }
-
-                self.configureSession(for: resolution, fps: fps, completion: completion)
             }
-        case .denied, .restricted:
-            DispatchQueue.main.async {
-                completion(false)
+        }
+        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .video) { _ in
+                DispatchQueue.main.async(execute: configure)
             }
-        @unknown default:
-            DispatchQueue.main.async {
-                completion(false)
-            }
+        } else {
+            configure()
         }
     }
 
     func startSession() {
         sessionQueue.async {
-            guard self.authorizationStatus == .authorized, self.isConfigured else {
-                return
-            }
+            self.wantsRunning = true
+            self.startIfNeeded()
+        }
+    }
 
-            if !self.session.isRunning {
-                self.session.startRunning()
-            }
-
-            DispatchQueue.main.async {
-                self.isSessionRunning = self.session.isRunning
-            }
+    private func startIfNeeded() {
+        guard wantsRunning, isConfigured, AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            return
+        }
+        if !session.isRunning { session.startRunning() }
+        let running = session.isRunning
+        DispatchQueue.main.async {
+            self.isSessionRunning = running
+            self.interruptionDescription = running ? nil : "Unable to start camera session"
         }
     }
 
     func stopSession() {
+        configurationID &+= 1
         sessionQueue.async {
-            guard self.session.isRunning else {
-                return
-            }
-
-            self.session.stopRunning()
+            self.wantsRunning = false
+            if self.session.isRunning { self.session.stopRunning() }
             DispatchQueue.main.async {
                 self.isSessionRunning = false
+                self.interruptionDescription = nil
             }
         }
+    }
+
+    private var currentInput: AVCaptureDeviceInput? {
+        session.inputs.compactMap { $0 as? AVCaptureDeviceInput }.first
     }
 
     func switchCamera(toFront: Bool, completion: @escaping (Bool, Bool) -> Void) {
+        let request = configurationID
         sessionQueue.async {
-            guard self.isConfigured else {
-                DispatchQueue.main.async {
-                    completion(false, self.isUsingFrontCamera)
-                }
-                return
-            }
-
-            let targetPosition: AVCaptureDevice.Position = toFront ? .front : .back
-            let fallbackPosition: AVCaptureDevice.Position = toFront ? .back : .front
-
-            guard
-                let currentInput = self.session.inputs.first(where: { $0 is AVCaptureDeviceInput }) as? AVCaptureDeviceInput,
-                let replacementDevice =
-                    Self.cameraDevice(for: targetPosition)
-                    ?? Self.cameraDevice(for: fallbackPosition)
-                    ?? AVCaptureDevice.default(for: .video)
-            else {
-                DispatchQueue.main.async {
-                    completion(false, self.isUsingFrontCamera)
-                }
-                return
-            }
-
-            let wasRunning = self.session.isRunning
-            if wasRunning {
-                self.session.stopRunning()
-            }
-
-            self.session.beginConfiguration()
-            self.session.removeInput(currentInput)
-
-            var switched = false
-            do {
-                let replacementInput = try AVCaptureDeviceInput(device: replacementDevice)
-                if self.session.canAddInput(replacementInput) {
-                    self.session.addInput(replacementInput)
-
-                    if Self.applyCaptureFormat(
-                        resolution: self.configuredResolution,
-                        fps: self.configuredFps,
-                        to: replacementDevice
-                    ) {
-                        self.activeCameraPosition = replacementDevice.position
-                        self.configureVideoOutputConnection()
-                        switched = true
-                    } else {
-                        self.session.removeInput(replacementInput)
-                    }
-                }
-            } catch {
-                switched = false
-            }
-
-            if !switched, self.session.canAddInput(currentInput) {
-                self.session.addInput(currentInput)
-                self.activeCameraPosition = currentInput.device.position
-                self.configureVideoOutputConnection()
-            }
-
-            self.session.commitConfiguration()
-
-            if wasRunning {
-                self.session.startRunning()
-            }
-
+            let position: AVCaptureDevice.Position = toFront ? .front : .back
+            let result = self.replaceInput(position: position)
+            let actual = self.currentInput?.device.position
             DispatchQueue.main.async {
-                self.isSessionRunning = self.session.isRunning
-                completion(switched, self.isUsingFrontCamera)
+                guard self.configurationID == request else { return }
+                if let actual { self.activeCameraPosition = actual }
+                completion(result, self.isUsingFrontCamera)
             }
         }
     }
 
-    private func configureSession(
-        for resolution: CaptureResolution,
-        fps: Int32,
-        completion: @escaping (Bool) -> Void
-    ) {
-        sessionQueue.async {
-            let wasRunning = self.session.isRunning
-
-            if
-                self.isConfigured,
-                self.configuredResolution == resolution,
-                self.configuredFps == fps
-            {
-                DispatchQueue.main.async {
-                    completion(true)
-                }
-                return
+    private func replaceInput(position: AVCaptureDevice.Position) -> Bool {
+        guard isConfigured, let currentInput else { return false }
+        if currentInput.device.position == position { return true }
+        guard let device = Self.cameraDevice(for: position),
+              let replacement = try? AVCaptureDeviceInput(device: device)
+        else { return false }
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        session.removeInput(currentInput)
+        if session.canAddInput(replacement) {
+            session.addInput(replacement)
+            if Self.applyCaptureFormat(resolution: configuredResolution, fps: configuredFps, to: device) {
+                configureVideoOutputConnection()
+                configuredPosition = position
+                return true
             }
+            session.removeInput(replacement)
+        }
 
-            self.session.beginConfiguration()
-            defer {
-                self.session.commitConfiguration()
-            }
-            self.isConfigured = false
+        isConfigured = false
+        if session.canAddInput(currentInput) {
+            session.addInput(currentInput)
+            isConfigured = Self.applyCaptureFormat(
+                resolution: configuredResolution, fps: configuredFps, to: currentInput.device
+            )
+            configureVideoOutputConnection()
+        }
+        return false
+    }
 
-            if self.session.canSetSessionPreset(resolution.sessionPreset) {
-                self.session.sessionPreset = resolution.sessionPreset
-            } else {
-                self.session.sessionPreset = .high
-            }
+    // Called only on sessionQueue. Return after the configuration transaction
+    // commits, so callers can safely start the session in their completion.
+    private func configureSession(for resolution: CaptureResolution, fps: Int32) -> Bool {
+        if isConfigured, configuredResolution == resolution, configuredFps == fps { return true }
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
 
-            self.session.inputs.forEach { self.session.removeInput($0) }
-            self.session.outputs.forEach { self.session.removeOutput($0) }
-
-            guard
-                let cameraDevice =
-                    Self.cameraDevice(for: .back)
-                    ?? Self.cameraDevice(for: .front)
-                    ?? AVCaptureDevice.default(for: .video)
+        if isConfigured, let device = currentInput?.device {
+            // Preserve the selected lens and its connections on a format change.
+            guard Self.applyCaptureFormat(resolution: resolution, fps: fps, to: device) else { return false }
+        } else {
+            session.inputs.forEach { session.removeInput($0) }
+            session.outputs.forEach { session.removeOutput($0) }
+            guard let device = currentInputDevice(),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input)
+            else { return false }
+            session.addInput(input)
+            if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
+            guard Self.applyCaptureFormat(resolution: resolution, fps: fps, to: device),
+                  session.canAddOutput(videoOutput)
             else {
-                DispatchQueue.main.async {
-                    completion(false)
-                }
-                return
+                session.removeInput(input)
+                return false
             }
-
-            do {
-                let cameraInput = try AVCaptureDeviceInput(device: cameraDevice)
-                guard self.session.canAddInput(cameraInput) else {
-                    DispatchQueue.main.async {
-                        completion(false)
-                    }
-                    return
-                }
-
-                self.session.addInput(cameraInput)
-                self.activeCameraPosition = cameraDevice.position
-
-                if self.session.canSetSessionPreset(.inputPriority) {
-                    self.session.sessionPreset = .inputPriority
-                }
-
-                guard Self.applyCaptureFormat(resolution: resolution, fps: fps, to: cameraDevice) else {
-                    DispatchQueue.main.async {
-                        completion(false)
-                    }
-                    return
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    completion(false)
-                }
-                return
-            }
-
-            self.videoOutput.alwaysDiscardsLateVideoFrames = true
-            self.videoOutput.videoSettings = [
+            session.addOutput(videoOutput)
+            videoOutput.alwaysDiscardsLateVideoFrames = true
+            videoOutput.automaticallyConfiguresOutputBufferDimensions = false
+            videoOutput.deliversPreviewSizedOutputBuffers = false
+            videoOutput.videoSettings = [
                 kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
             ]
-            self.videoOutput.setSampleBufferDelegate(self, queue: self.outputQueue)
-
-            guard self.session.canAddOutput(self.videoOutput) else {
-                DispatchQueue.main.async {
-                    completion(false)
-                }
-                return
-            }
-
-            self.session.addOutput(self.videoOutput)
-            self.configureVideoOutputConnection()
-
-            self.isConfigured = true
-            self.configuredResolution = resolution
-            self.configuredFps = fps
-            self.registerSessionObserversIfNeeded()
-
-            if wasRunning, !self.session.isRunning {
-                self.session.startRunning()
-            }
-
-            DispatchQueue.main.async {
-                self.isSessionRunning = self.session.isRunning
-                completion(true)
-            }
+            videoOutput.setSampleBufferDelegate(self, queue: outputQueue)
+            configuredPosition = device.position
+            registerSessionObserversIfNeeded()
         }
+        configureVideoOutputConnection()
+        isConfigured = true
+        configuredResolution = resolution
+        configuredFps = fps
+        return true
+    }
+
+    private func currentInputDevice() -> AVCaptureDevice? {
+        if let configuredPosition { return Self.cameraDevice(for: configuredPosition) }
+        return Self.cameraDevice(for: .back) ?? Self.cameraDevice(for: .front)
     }
 
     private func configureVideoOutputConnection() {
@@ -385,6 +299,7 @@ final class CameraController: NSObject, ObservableObject {
         }
 
         if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
             connection.isVideoMirrored = false
         }
     }
@@ -503,7 +418,7 @@ final class CameraController: NSObject, ObservableObject {
                     let error = notification.userInfo?[AVCaptureSessionErrorKey] as? AVError,
                     error.code == .mediaServicesWereReset
                 {
-                    self.startSession()
+                    self.sessionQueue.async { self.startIfNeeded() }
                     return
                 }
 
@@ -531,8 +446,6 @@ final class CameraController: NSObject, ObservableObject {
             return "Camera unavailable with multiple foreground apps"
         case .videoDeviceNotAvailableDueToSystemPressure:
             return "Camera paused due to system pressure"
-        case .sensitiveContentMitigationActivated:
-            return "Camera paused by sensitive content protection"
         @unknown default:
             return "Camera session interrupted"
         }
@@ -545,12 +458,6 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let size = CVImageBufferGetEncodedSize(imageBuffer)
-        let expected = configuredResolution.dimensions
-        guard Int32(size.width) == expected.width, Int32(size.height) == expected.height else {
-            return
-        }
-        onSampleBuffer?(sampleBuffer)
+        sampleHandler?(sampleBuffer)
     }
 }

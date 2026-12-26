@@ -123,6 +123,7 @@ final class PhoneCamDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private var streamSource: PhoneCamStreamSource!
     private var streamingClientCount: UInt32 = 0
     private var streamTimer: DispatchSourceTimer?
+    private var activeFormatIndex = 1
     private var frameDuration = CMTime(value: 1, timescale: 30)
     private var lastDeliveredBuffer: CMSampleBuffer?
 
@@ -153,6 +154,13 @@ final class PhoneCamDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
         ipcReceiver.onSampleBuffer = { [weak self] sampleBuffer in
             self?.accept(sampleBuffer)
+        }
+
+        ipcReceiver.onDisconnect = { [weak self] in
+            self?.outputQueue.async { [weak self] in
+                self?.frameBufferQueue.removeAll()
+                self?.lastDeliveredBuffer = nil
+            }
         }
 
         do {
@@ -193,22 +201,37 @@ final class PhoneCamDeviceSource: NSObject, CMIOExtensionDeviceSource {
         _ = deviceProperties
     }
 
-    func activeFormatDidChange() {
-        outputQueue.async {
-            self.frameBufferQueue.removeAll()
-            self.lastDeliveredBuffer = nil
-            self.publishActiveFormatLocked()
+    func streamConfiguration() -> (index: Int, duration: CMTime) {
+        outputQueue.sync { (activeFormatIndex, frameDuration) }
+    }
+
+    func setStreamConfiguration(index: Int?, duration: CMTime?) {
+        outputQueue.sync {
+            let nextIndex = index ?? activeFormatIndex
+            let nextDuration = duration ?? frameDuration
+            let cadenceChanged = CMTimeCompare(nextDuration, frameDuration) != 0
+            guard nextIndex != activeFormatIndex || cadenceChanged else { return }
+
+            activeFormatIndex = nextIndex
+            frameDuration = nextDuration
+            frameBufferQueue.removeAll()
+            lastDeliveredBuffer = nil
+            publishActiveFormatLocked()
+            if cadenceChanged && streamingClientCount > 0 {
+                rebuildStreamTimerLocked()
+            }
         }
     }
 
     private func accept(_ sampleBuffer: CMSampleBuffer) {
-        outputQueue.async {
+        // Bound queued image memory even if the output consumer is slow.
+        outputQueue.sync {
             guard
-                self.streamSource.formats.indices.contains(self.streamSource.activeFormatIndex),
+                self.streamSource.formats.indices.contains(self.activeFormatIndex),
                 let incoming = CMSampleBufferGetFormatDescription(sampleBuffer)
             else { return }
             let selected =
-                self.streamSource.formats[self.streamSource.activeFormatIndex].formatDescription
+                self.streamSource.formats[self.activeFormatIndex].formatDescription
             let incomingDimensions = CMVideoFormatDescriptionGetDimensions(incoming)
             let selectedDimensions = CMVideoFormatDescriptionGetDimensions(selected)
             guard
@@ -248,30 +271,9 @@ final class PhoneCamDeviceSource: NSObject, CMIOExtensionDeviceSource {
         }
     }
 
-    func setFrameDuration(_ newFrameDuration: CMTime) {
-        outputQueue.async {
-            guard
-                newFrameDuration.isValid,
-                !newFrameDuration.isIndefinite,
-                newFrameDuration.seconds > 0
-            else {
-                return
-            }
-
-            self.frameDuration = newFrameDuration
-            self.publishActiveFormatLocked()
-
-            guard self.streamingClientCount > 0 else {
-                return
-            }
-
-            self.rebuildStreamTimerLocked()
-        }
-    }
-
     private func publishActiveFormatLocked() {
-        guard streamSource.formats.indices.contains(streamSource.activeFormatIndex) else { return }
-        let format = streamSource.formats[streamSource.activeFormatIndex].formatDescription
+        guard streamSource.formats.indices.contains(activeFormatIndex) else { return }
+        let format = streamSource.formats[activeFormatIndex].formatDescription
         let dimensions = CMVideoFormatDescriptionGetDimensions(format)
         let fps = UInt8(clamping: Int((1.0 / frameDuration.seconds).rounded()))
         ipcReceiver.publishFormat(width: dimensions.width, height: dimensions.height, fps: fps)
@@ -307,25 +309,25 @@ final class PhoneCamDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
         lastDeliveredBuffer = sampleBuffer
 
-        streamSource.stream.send(
-            sampleBuffer,
-            discontinuity: [],
-            hostTimeInNanoseconds: Self.hostTimeInNanoseconds(for: sampleBuffer)
-        )
-    }
-
-    private static func hostTimeInNanoseconds(for sampleBuffer: CMSampleBuffer) -> UInt64 {
-        let pts = sampleBuffer.presentationTimeStamp
-
-        if pts.isValid, !pts.isIndefinite {
-            let nanoseconds = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .default)
-            if nanoseconds.value > 0 {
-                return UInt64(nanoseconds.value)
-            }
-        }
-
+        // The phone PTS has a different origin. Each timer tick, including a
+        // repeated frame, needs a fresh timestamp in the extension host clock.
         let now = CMClockGetTime(CMClockGetHostTimeClock())
-        return UInt64(max(0, now.seconds * 1_000_000_000))
+        var timing = CMSampleTimingInfo(
+            duration: frameDuration, presentationTimeStamp: now, decodeTimeStamp: .invalid
+        )
+        var timedBuffer: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault, sampleBuffer: sampleBuffer,
+            sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleBufferOut: &timedBuffer
+        )
+        guard status == noErr, let timedBuffer else { return }
+        let timestamp = CMTimeConvertScale(now, timescale: 1_000_000_000, method: .default)
+        streamSource.stream.send(
+            timedBuffer,
+            discontinuity: [],
+            hostTimeInNanoseconds: UInt64(clamping: timestamp.value)
+        )
     }
 
     private static func createStreamFormats() -> [CMIOExtensionStreamFormat] {

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ink">#101415</color>
+    <color name="surface">#181D1E</color>
+    <color name="surface_raised">#242B2C</color>
+    <color name="hairline">#2D3637</color>
+    <color name="text_primary">#EDF2F0</color>
+    <color name="text_secondary">#A5B1AE</color>
+    <color name="mint">#A4E6C9</color>
+    <color name="on_mint">#0C1F17</color>
+    <color name="amber">#F1C57F</color>
+    <color name="coral">#FFA494</color>
+    <color name="brand_blades">#EFF4F2</color>
+    <color name="brand_link">#8FE3C0</color>
+    <color name="press_overlay">#33EDF2F0</color>
+</resources>

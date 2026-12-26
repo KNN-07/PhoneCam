@@ -52,4 +52,29 @@ class EncodedNalUnitTest {
         )
         assertArrayEquals(idr, EncodedNalUnit.prefixParameterSets(parameterSets, idr, false))
     }
+
+    @Test
+    fun lengthPrefixWithThreeByteStartCodePatternIsNotAnnexB() {
+        val nal = ByteArray(257) { 0x65 }
+        assertArrayEquals(
+            byteArrayOf(0, 0, 0, 1) + nal,
+            EncodedNalUnit.toAnnexB(byteArrayOf(0, 0, 1, 1) + nal, VideoCodec.H264),
+        )
+    }
+
+    @Test
+    fun inBandParameterSetsNeedNoDuplicatePrefix() {
+        val avc = byteArrayOf(0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1)
+        assertArrayEquals(avc, EncodedNalUnit.prefixParameterSets(null, avc, true, VideoCodec.H264))
+        val hevc = byteArrayOf(
+            0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1,
+        )
+        assertArrayEquals(hevc, EncodedNalUnit.prefixParameterSets(hevc, hevc, true, VideoCodec.HEVC))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun partialHevcParameterSetsCannotReplaceMissingConfiguration() {
+        val payload = byteArrayOf(0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1)
+        EncodedNalUnit.prefixParameterSets(null, payload, true, VideoCodec.HEVC)
+    }
 }

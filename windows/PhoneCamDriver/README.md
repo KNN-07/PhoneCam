@@ -35,6 +35,11 @@ Frame Format:
 [N bytes]  NV12 pixel data (width * height * 1.5 bytes)
 ```
 
+The filter creates the pipe when streaming starts. Each new desktop connection
+receives one 16-byte event containing `PCFM`, little-endian 32-bit width and height,
+one byte for frames per second, one zero byte for NV12, and two reserved zero bytes.
+To change formats, stop the graph and renegotiate the connection before restarting.
+
 ## Requirements
 
 - Windows 10 or later
@@ -124,7 +129,7 @@ The filter registers under:
 
 ### No Video
 
-- Check that named pipe is created by Tauri app (`\\.\pipe\PhoneCam`)
+- Check that the running DirectShow filter created the named pipe (`\\.\pipe\PhoneCam`)
 - Verify Tauri app has proper permissions
 - Check Event Viewer for errors
 
@@ -140,8 +145,8 @@ The filter supports the following formats:
 
 - **NV12**: Primary format (420 planar, 8-bit)
 - **YUY2/YUYV**: Secondary format (packed YUV)
-- **Resolutions**: 640x480 (480p), 1280x720 (720p), 1920x1080 (1080p)
-- **Frame Rate**: 30 FPS (configurable)
+- **Resolutions**: 640x480 (480p), 1280x720 (720p), 1920x1080 (1080p), 2560x1440, 3840x2160
+- **Frame Rate**: 15, 30, or 60 FPS
 
 ## Security Notes
 

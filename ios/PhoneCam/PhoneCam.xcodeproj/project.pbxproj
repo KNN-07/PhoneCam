@@ -15,6 +15,7 @@
 		A1B2C3D4E5F6010000000006 /* VideoEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6020000000011 /* VideoEncoder.swift */; };
 		A1B2C3D4E5F6010000000007 /* StreamManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6020000000012 /* StreamManager.swift */; };
 		A1B2C3D4E5F6010000000008 /* PhoneCamTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6020000000021 /* PhoneCamTests.swift */; };
+		A1B2C3D4E5F6010000000009 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6020000000013 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -32,6 +33,7 @@
 		A1B2C3D4E5F6020000000012 /* StreamManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamManager.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6020000000020 /* PhoneCamTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PhoneCamTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A1B2C3D4E5F6020000000021 /* PhoneCamTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneCamTests.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6020000000013 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -73,6 +75,7 @@
 		A1B2C3D4E5F6040000000003 /* PhoneCam */ = {
 			isa = PBXGroup;
 			children = (
+				A1B2C3D4E5F6020000000013 /* Assets.xcassets */,
 				A1B2C3D4E5F6020000000010 /* CameraController.swift */,
 				A1B2C3D4E5F6020000000002 /* ContentView.swift */,
 				A1B2C3D4E5F6020000000011 /* VideoEncoder.swift */,
@@ -185,6 +188,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A1B2C3D4E5F6010000000009 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

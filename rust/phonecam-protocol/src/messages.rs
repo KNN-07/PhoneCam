@@ -135,8 +135,14 @@ fn decode_payload<T>(payload: &[u8]) -> Result<T, MessageCodecError>
 where
     T: DeserializeOwned,
 {
-    let (decoded, bytes_read): (T, usize) =
-        bincode::serde::decode_from_slice(payload, bincode::config::standard())?;
+    // A nested byte/string length can trigger allocation before bincode sees EOF.
+    // Its budget counts integer widths before varint compression. Leave room for
+    // the metadata (including all 30 profiles) of a full-size wire frame.
+    const DECODE_LIMIT: usize = crate::framing::MAX_FRAME_BYTES + 1024;
+    let (decoded, bytes_read): (T, usize) = bincode::serde::decode_from_slice(
+        payload,
+        bincode::config::standard().with_limit::<DECODE_LIMIT>(),
+    )?;
 
     if bytes_read != payload.len() {
         return Err(MessageCodecError::TrailingBytes {

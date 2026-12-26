@@ -14,6 +14,7 @@ use tokio::{
 };
 
 const DEFAULT_MONITOR_INTERVAL: Duration = Duration::from_secs(1);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -223,13 +224,12 @@ impl AdbManager {
             return Err(AdbError::InvalidPort(host_port));
         }
 
-        self.ensure_server_started().await?;
-
         let target_serial = self.resolve_target_serial(serial).await?;
         let args = vec![
             "-s".to_string(),
             target_serial.clone(),
             "reverse".to_string(),
+            "--no-rebind".to_string(),
             format!("tcp:{device_port}"),
             format!("tcp:{host_port}"),
         ];
@@ -246,8 +246,6 @@ impl AdbManager {
         if device_port == 0 {
             return Err(AdbError::InvalidPort(device_port));
         }
-
-        self.ensure_server_started().await?;
 
         let target_serial = match serial.map(str::trim).filter(|value| !value.is_empty()) {
             Some(serial) => serial.to_string(),
@@ -282,7 +280,10 @@ impl AdbManager {
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = ticker.tick() => {}
+                }
 
                 let current_devices = match manager.list_devices_raw().await {
                     Ok(devices) => devices,
@@ -448,13 +449,15 @@ impl AdbManager {
 
     async fn run_success(&self, args: Vec<String>) -> Result<String, AdbError> {
         let adb_path = self.resolve_adb_path().await?;
-        let output = Command::new(&adb_path)
+        let command = Command::new(&adb_path)
             .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output()
+            .output();
+        let output = time::timeout(COMMAND_TIMEOUT, command)
             .await
+            .map_err(|_| AdbError::Io(format!("ADB command timed out: {}", args.join(" "))))?
             .map_err(|error| {
                 AdbError::Io(format!("failed to execute {}: {error}", adb_path.display()))
             })?;
@@ -529,13 +532,13 @@ async fn discover_adb_binary() -> Result<PathBuf, AdbError> {
     let mut searched = Vec::<PathBuf>::new();
     let mut candidates = Vec::<PathBuf>::new();
 
-    push_candidate(&mut candidates, PathBuf::from("adb"));
-
     if let Some(path) = env::var_os("ADB_PATH") {
         let explicit = PathBuf::from(path);
         push_candidate(&mut candidates, explicit.clone());
         push_candidate(&mut candidates, explicit.join(adb_binary_name()));
     }
+
+    push_candidate(&mut candidates, PathBuf::from("adb"));
 
     if let Some(path) = env::var_os("ANDROID_HOME") {
         push_candidate(
@@ -627,15 +630,14 @@ async fn discover_adb_binary() -> Result<PathBuf, AdbError> {
 }
 
 async fn probe_adb_binary(candidate: &Path) -> bool {
-    let output = Command::new(candidate)
+    let command = Command::new(candidate)
         .arg("version")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await;
+        .output();
 
-    let Ok(output) = output else {
+    let Ok(Ok(output)) = time::timeout(COMMAND_TIMEOUT, command).await else {
         return false;
     };
 

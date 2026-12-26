@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    env_logger::init();
     phonecam_desktop::run();
 }

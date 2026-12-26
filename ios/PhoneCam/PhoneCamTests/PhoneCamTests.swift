@@ -1,3 +1,4 @@
+import CoreMedia
 import XCTest
 @testable import PhoneCam
 
@@ -152,5 +153,40 @@ final class PhoneCamTests: XCTestCase {
                 parameterSets: []
             )
         )
+    }
+
+    func testMissingRequestedProfileNeverSelectsAnUnrequestedCodec() {
+        let hevc = StreamProfile(codec: .hevc, width: 1280, height: 720, fps: 30)
+        let avc = StreamProfile(codec: .h264, width: 1280, height: 720, fps: 30)
+        XCTAssertTrue(streamConfigurationCandidates(requested: hevc, available: [avc]).isEmpty)
+        let differentFPS = StreamProfile(codec: .h264, width: 1280, height: 720, fps: 60)
+        XCTAssertEqual(
+            streamConfigurationCandidates(requested: hevc, available: [hevc, differentFPS]),
+            [hevc]
+        )
+    }
+
+    func testAnnexBConversionRespectsDataSliceBounds() throws {
+        let slice = Data([0xFF, 2, 0x65, 1, 2, 0x41, 2]).dropFirst()
+        XCTAssertEqual(
+            try VideoEncoder.makeAnnexB(lengthPrefixedData: slice, nalLengthBytes: 1, parameterSets: []),
+            Data([0, 0, 0, 1, 0x65, 1, 0, 0, 0, 1, 0x41, 2])
+        )
+    }
+
+    func testEmptySamplesAndEmptyParameterSetsAreRejected() {
+        XCTAssertThrowsError(try VideoEncoder.makeAnnexB(
+            lengthPrefixedData: Data(), nalLengthBytes: 4, parameterSets: [Data([0x67])]
+        ))
+        XCTAssertThrowsError(try VideoEncoder.makeAnnexB(
+            lengthPrefixedData: Data([1, 0x65]), nalLengthBytes: 1, parameterSets: [Data()]
+        ))
+    }
+
+    func testNanosecondClockDoesNotOverflowAfterSeveralHoursOfUptime() {
+        let time = CMTime(value: 86_400_000_123_456, timescale: 1_000_000_000)
+        XCTAssertEqual(VideoEncoder.toMicroseconds(time), 86_400_000_123)
+        XCTAssertEqual(VideoEncoder.toMicroseconds(.invalid), 0)
+        XCTAssertEqual(VideoEncoder.toMicroseconds(CMTime(value: -1, timescale: 30)), 0)
     }
 }

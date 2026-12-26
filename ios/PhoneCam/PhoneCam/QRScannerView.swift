@@ -6,50 +6,18 @@ struct QRScannerView: View {
     let onScannedUri: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var scannerController = QRScannerController()
+    @State private var panelContentHeight: CGFloat = 0
 
     var body: some View {
-        ZStack {
-            QRScannerPreview(session: scannerController.session)
-                .ignoresSafeArea()
-
-            VStack(spacing: 16) {
-                Text(scannerController.statusText)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.7), in: Capsule())
-
-                if scannerController.permissionDenied {
-                    Text("Enable camera permission in Settings to scan PhoneCam QR codes.")
-                        .font(.footnote)
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(14)
-                        .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .padding(.horizontal)
-                }
-
-                Spacer()
-
-                Button {
-                    dismiss()
-                } label: {
-                    Text("Cancel")
-                        .font(.headline)
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 26)
-                        .padding(.vertical, 12)
-                        .background(Color.black.opacity(0.7), in: Capsule())
-                }
-                .padding(.bottom, 30)
-            }
+        GeometryReader { proxy in
+            layout(panelHeight: min(panelContentHeight, proxy.size.height * 0.6))
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(Theme.ink.ignoresSafeArea())
         .onAppear {
-            scannerController.onDetectedUri = { scannedUri in
-                onScannedUri(scannedUri)
+            scannerController.onDetectedUri = { uri in
+                onScannedUri(uri)
                 dismiss()
             }
             scannerController.start()
@@ -57,133 +25,264 @@ struct QRScannerView: View {
         .onDisappear {
             scannerController.stop()
         }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                scannerController.start()
+            }
+        }
+        .onChange(of: scannerController.hint) { hint in
+            UIAccessibility.post(notification: .announcement, argument: hint)
+        }
+    }
+
+    private func layout(panelHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(Theme.textPrimary)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Close scanner")
+
+                Text("Scan QR Code")
+                    .font(.headline)
+                    .foregroundColor(Theme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+
+                Spacer()
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+
+            ZStack {
+                CameraPreview(
+                    session: scannerController.session,
+                    gravity: .resizeAspectFill,
+                    revision: PreviewRevision(running: scannerController.isRunning)
+                )
+                .accessibilityElement()
+                .accessibilityLabel("Camera preview")
+
+                if scannerController.state == .scanning {
+                    ScanReticle()
+                        .stroke(Theme.mint, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+                        .aspectRatio(1, contentMode: .fit)
+                        .frame(maxWidth: 240, maxHeight: 240)
+                        .padding(16)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+
+            ScrollView {
+                panel.reportHeight(to: $panelContentHeight)
+            }
+            .frame(height: panelHeight)
+            .background(Theme.surface.ignoresSafeArea(edges: [.horizontal, .bottom]))
+        }
+    }
+
+    private var panel: some View {
+        VStack(spacing: 8) {
+            if let title = scannerController.state.title {
+                Text(title)
+                    .font(.title3.weight(.semibold))
+                    .foregroundColor(Theme.textPrimary)
+            }
+
+            Text(scannerController.hint)
+                .font(.subheadline)
+                .foregroundColor(Theme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            switch scannerController.state {
+            case .scanning, .restricted:
+                EmptyView()
+            case .denied:
+                OpenSettingsButton(prominent: true)
+                    .padding(.top, 8)
+            case .failed:
+                Button("Restart Camera") {
+                    scannerController.start()
+                }
+                .buttonStyle(DeckButtonStyle(prominent: true, fillsWidth: false))
+                .padding(.top, 8)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: 440)
+        .padding(20)
+        .frame(maxWidth: .infinity)
     }
 }
 
-private struct QRScannerPreview: UIViewRepresentable {
-    let session: AVCaptureSession
+private struct ScanReticle: Shape {
+    func path(in rect: CGRect) -> Path {
+        let radius: CGFloat = 14
+        let arm: CGFloat = 26
+        var path = Path()
 
-    func makeUIView(context: Context) -> QRScannerPreviewContainerView {
-        let view = QRScannerPreviewContainerView()
-        view.previewLayer.videoGravity = .resizeAspectFill
-        view.previewLayer.session = session
-        return view
-    }
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY + radius + arm))
+        path.addArc(
+            tangent1End: CGPoint(x: rect.minX, y: rect.minY),
+            tangent2End: CGPoint(x: rect.minX + radius + arm, y: rect.minY),
+            radius: radius
+        )
+        path.addLine(to: CGPoint(x: rect.minX + radius + arm, y: rect.minY))
 
-    func updateUIView(_ uiView: QRScannerPreviewContainerView, context: Context) {
-        uiView.previewLayer.session = session
-    }
-}
+        path.move(to: CGPoint(x: rect.maxX - radius - arm, y: rect.minY))
+        path.addArc(
+            tangent1End: CGPoint(x: rect.maxX, y: rect.minY),
+            tangent2End: CGPoint(x: rect.maxX, y: rect.minY + radius + arm),
+            radius: radius
+        )
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + radius + arm))
 
-private final class QRScannerPreviewContainerView: UIView {
-    override class var layerClass: AnyClass {
-        AVCaptureVideoPreviewLayer.self
-    }
+        path.move(to: CGPoint(x: rect.maxX, y: rect.maxY - radius - arm))
+        path.addArc(
+            tangent1End: CGPoint(x: rect.maxX, y: rect.maxY),
+            tangent2End: CGPoint(x: rect.maxX - radius - arm, y: rect.maxY),
+            radius: radius
+        )
+        path.addLine(to: CGPoint(x: rect.maxX - radius - arm, y: rect.maxY))
 
-    var previewLayer: AVCaptureVideoPreviewLayer {
-        layer as! AVCaptureVideoPreviewLayer
+        path.move(to: CGPoint(x: rect.minX + radius + arm, y: rect.maxY))
+        path.addArc(
+            tangent1End: CGPoint(x: rect.minX, y: rect.maxY),
+            tangent2End: CGPoint(x: rect.minX, y: rect.maxY - radius - arm),
+            radius: radius
+        )
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - radius - arm))
+
+        return path
     }
 }
 
 private final class QRScannerController: NSObject, ObservableObject, AVCaptureMetadataOutputObjectsDelegate {
+    enum State {
+        case scanning, denied, restricted, failed
+
+        var title: String? {
+            switch self {
+            case .scanning: return nil
+            case .denied, .restricted: return "Camera access is off"
+            case .failed: return "Scanner couldn’t start"
+            }
+        }
+    }
+
+    private static let scanHint = "Point the camera at the code shown by PhoneCam on your computer."
+    private static let wrongCodeHint = "That code isn’t from PhoneCam. Use the one shown in the desktop app."
+
     let session = AVCaptureSession()
 
-    @Published var statusText = "Point camera at a PhoneCam QR code"
-    @Published var permissionDenied = false
+    @Published private(set) var state = State.scanning
+    @Published private(set) var hint = QRScannerController.scanHint
+    @Published private(set) var isRunning = false
 
     var onDetectedUri: ((String) -> Void)?
 
     private let sessionQueue = DispatchQueue(label: "com.phonecam.ios.qr.session")
+    // Touched only on sessionQueue.
     private var isConfigured = false
+    // Touched only on the main thread, which also receives metadata.
+    private var isActive = false
     private var didEmitResult = false
+    private var hintReset: DispatchWorkItem?
 
     func start() {
-        let authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
-        switch authorizationStatus {
+        isActive = true
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            configureSessionIfNeededAndStart()
+            startSession()
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                guard let self else {
-                    return
-                }
-
-                DispatchQueue.main.async {
-                    self.permissionDenied = !granted
-                }
-
-                if granted {
-                    self.configureSessionIfNeededAndStart()
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isActive else { return }
+                    self.start()
                 }
             }
-        case .denied, .restricted:
-            DispatchQueue.main.async {
-                self.permissionDenied = true
-                self.statusText = "Camera permission required"
-            }
+        case .restricted:
+            show(.restricted, hint: "This device restricts camera access, so PhoneCam can’t scan codes.")
+        case .denied:
+            show(.denied, hint: "Turn on Camera for PhoneCam in Settings to scan the code.")
         @unknown default:
-            DispatchQueue.main.async {
-                self.permissionDenied = true
-                self.statusText = "Camera permission required"
-            }
+            show(.denied, hint: "Turn on Camera for PhoneCam in Settings to scan the code.")
         }
     }
 
     func stop() {
-        sessionQueue.async {
-            if self.session.isRunning {
-                self.session.stopRunning()
+        isActive = false
+        hintReset?.cancel()
+        sessionQueue.async { [session] in
+            if session.isRunning {
+                session.stopRunning()
             }
-            self.didEmitResult = false
         }
     }
 
-    private func configureSessionIfNeededAndStart() {
+    private func show(_ state: State, hint: String) {
+        hintReset?.cancel()
+        self.state = state
+        self.hint = hint
+    }
+
+    private func startSession() {
+        show(.scanning, hint: Self.scanHint)
         sessionQueue.async {
-            if !self.isConfigured {
-                self.session.beginConfiguration()
-                self.session.sessionPreset = .high
-
-                guard
-                    let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-                        ?? AVCaptureDevice.default(for: .video),
-                    let input = try? AVCaptureDeviceInput(device: camera),
-                    self.session.canAddInput(input)
-                else {
-                    self.session.commitConfiguration()
-                    DispatchQueue.main.async {
-                        self.statusText = "Unable to access camera"
-                    }
-                    return
-                }
-
-                self.session.addInput(input)
-
-                let metadataOutput = AVCaptureMetadataOutput()
-                guard self.session.canAddOutput(metadataOutput) else {
-                    self.session.commitConfiguration()
-                    DispatchQueue.main.async {
-                        self.statusText = "Unable to configure scanner"
-                    }
-                    return
-                }
-
-                self.session.addOutput(metadataOutput)
-                metadataOutput.setMetadataObjectsDelegate(self, queue: .main)
-                metadataOutput.metadataObjectTypes = [.qr]
-
-                self.session.commitConfiguration()
-                self.isConfigured = true
-            }
-
-            if !self.session.isRunning {
+            let configured = self.configureIfNeeded()
+            if configured, !self.session.isRunning {
                 self.session.startRunning()
             }
-
+            let running = self.session.isRunning
             DispatchQueue.main.async {
-                self.statusText = "Point camera at a PhoneCam QR code"
+                guard self.isActive else { return }
+                self.isRunning = running
+                if !running {
+                    self.show(.failed, hint: "Another app may be using the camera. Close it, then restart the camera.")
+                }
             }
         }
+    }
+
+    private func configureIfNeeded() -> Bool {
+        if isConfigured {
+            return true
+        }
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        session.inputs.forEach { session.removeInput($0) }
+        session.outputs.forEach { session.removeOutput($0) }
+        session.sessionPreset = .high
+
+        guard
+            let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(for: .video),
+            let input = try? AVCaptureDeviceInput(device: camera),
+            session.canAddInput(input)
+        else {
+            return false
+        }
+        session.addInput(input)
+
+        let metadataOutput = AVCaptureMetadataOutput()
+        guard session.canAddOutput(metadataOutput) else {
+            return false
+        }
+        session.addOutput(metadataOutput)
+        guard metadataOutput.availableMetadataObjectTypes.contains(.qr) else {
+            return false
+        }
+        metadataOutput.setMetadataObjectsDelegate(self, queue: .main)
+        metadataOutput.metadataObjectTypes = [.qr]
+        isConfigured = true
+        return true
     }
 
     func metadataOutput(
@@ -191,22 +290,38 @@ private final class QRScannerController: NSObject, ObservableObject, AVCaptureMe
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !didEmitResult else {
+        guard isActive, !didEmitResult else {
             return
         }
 
-        let scannedUri =
-            metadataObjects
-                .compactMap { $0 as? AVMetadataMachineReadableCodeObject }
-                .first { $0.type == .qr }?
-                .stringValue
-
-        guard let scannedUri, scannedUri.hasPrefix("phonecam://") else {
+        let codes = metadataObjects.compactMap { ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }
+        guard !codes.isEmpty else {
             return
         }
 
+        guard let uri = codes.first(where: Self.isPhoneCamCode) else {
+            showWrongCode()
+            return
+        }
         didEmitResult = true
-        statusText = "QR code detected"
-        onDetectedUri?(scannedUri)
+        onDetectedUri?(uri)
+    }
+
+    private static func isPhoneCamCode(_ code: String) -> Bool {
+        guard code.hasPrefix("phonecam://"), let parsed = code.withCString({ phonecam_parse_qr_code_uri($0) }) else {
+            return false
+        }
+        phonecam_string_free(parsed)
+        return true
+    }
+
+    private func showWrongCode() {
+        hint = Self.wrongCodeHint
+        hintReset?.cancel()
+        let reset = DispatchWorkItem { [weak self] in
+            self?.hint = Self.scanHint
+        }
+        hintReset = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: reset)
     }
 }

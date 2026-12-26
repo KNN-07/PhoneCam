@@ -12,16 +12,15 @@ struct PhoneCamApp: App {
         _cameraController = StateObject(wrappedValue: cameraController)
         _streamManager = StateObject(wrappedValue: streamManager)
 
-        let uniffiMessage = ffiTestMessage()
-        print("FFI test (UniFFI): \(uniffiMessage)")
-
+        #if DEBUG
+        print("FFI test (UniFFI): \(ffiTestMessage())")
         if let ptr = phonecam_ffi_test_message() {
-            let message = String(cString: ptr)
-            print("FFI test (raw C): \(message)")
+            print("FFI test (raw C): \(String(cString: ptr))")
             phonecam_string_free(ptr)
         } else {
             print("FFI test (raw C): failed to fetch Rust message")
         }
+        #endif
     }
 
     var body: some Scene {
@@ -30,6 +29,8 @@ struct PhoneCamApp: App {
                 cameraController: cameraController,
                 streamManager: streamManager
             )
+            .preferredColorScheme(.dark)
+            .tint(Theme.mint)
         }
     }
 }

@@ -12,15 +12,9 @@ enum IPCReceiverError: Error {
     case listenFailed(Int32)
 }
 
-private struct NV12FramePacket {
-    let width: Int
-    let height: Int
-    let timestampNanoseconds: UInt64
-    let payload: Data
-}
-
 final class IPCReceiver {
     var onSampleBuffer: ((CMSampleBuffer) -> Void)?
+    var onDisconnect: (() -> Void)?
 
     private let logger = Logger(
         subsystem: "com.phonecam.driver.cameraextension",
@@ -44,7 +38,8 @@ final class IPCReceiver {
     }
 
     deinit {
-        stop()
+        // Never enqueue an escaping reference to self during deinitialization.
+        stopLocked()
     }
 
     func start() throws {
@@ -70,8 +65,10 @@ final class IPCReceiver {
         )
 
         let serverFlags = fcntl(socketFD, F_GETFL, 0)
-        if serverFlags >= 0 {
-            _ = fcntl(socketFD, F_SETFL, serverFlags | O_NONBLOCK)
+        guard serverFlags >= 0, fcntl(socketFD, F_SETFL, serverFlags | O_NONBLOCK) == 0 else {
+            let error = errno
+            close(socketFD)
+            throw IPCReceiverError.socketCreationFailed(error)
         }
 
         var address = sockaddr_un()
@@ -89,7 +86,8 @@ final class IPCReceiver {
             destination.copyBytes(from: socketPathBytes)
         }
 
-        let addressLength = socklen_t(MemoryLayout<sa_family_t>.size + socketPathCString.count)
+        let addressLength = socklen_t(MemoryLayout<sockaddr_un>.size)
+        address.sun_len = UInt8(addressLength)
         let bindStatus = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(socketFD, $0, addressLength)
@@ -141,20 +139,18 @@ final class IPCReceiver {
     }
 
     func stop() {
-        queue.async {
-            self.clients.values.forEach { client in
-                client.readSource?.cancel()
-            }
-            self.clients.removeAll()
+        queue.async { self.stopLocked() }
+    }
 
-            self.serverReadSource?.cancel()
-            self.serverReadSource = nil
-            self.serverFileDescriptor = -1
-
-            if let socketURL = self.socketURL {
-                try? Self.removeSocketFileIfPresent(at: socketURL)
-                self.socketURL = nil
-            }
+    private func stopLocked() {
+        clients.values.forEach { $0.readSource?.cancel() }
+        clients.removeAll()
+        serverReadSource?.cancel()
+        serverReadSource = nil
+        serverFileDescriptor = -1
+        if let socketURL {
+            try? Self.removeSocketFileIfPresent(at: socketURL)
+            self.socketURL = nil
         }
     }
 
@@ -180,8 +176,12 @@ final class IPCReceiver {
 
     private func configureClientSocket(_ fileDescriptor: Int32) {
         let flags = fcntl(fileDescriptor, F_GETFL, 0)
-        if flags >= 0 {
-            _ = fcntl(fileDescriptor, F_SETFL, flags | O_NONBLOCK)
+        var noSignal: Int32 = 1
+        guard flags >= 0, fcntl(fileDescriptor, F_SETFL, flags | O_NONBLOCK) == 0,
+              setsockopt(fileDescriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSignal,
+                         socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            close(fileDescriptor)
+            return
         }
 
         let client = IPCClientConnection(fileDescriptor: fileDescriptor)
@@ -221,7 +221,8 @@ final class IPCReceiver {
     private func readFromClient(_ client: IPCClientConnection) {
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
 
-        while true {
+        // Let format notifications and other clients run during continuous input.
+        for _ in 0..<16 {
             let readCount: ssize_t = buffer.withUnsafeMutableBytes { rawBuffer in
                 guard let baseAddress = rawBuffer.baseAddress else {
                     return -1
@@ -231,8 +232,17 @@ final class IPCReceiver {
             }
 
             if readCount > 0 {
-                client.pendingData.append(contentsOf: buffer.prefix(Int(readCount)))
-                processPendingData(for: client)
+                do {
+                    client.reader.append(buffer.prefix(readCount))
+                    while let packet = try client.reader.nextPacket() {
+                        if let sampleBuffer = makeSampleBuffer(from: packet) {
+                            onSampleBuffer?(sampleBuffer)
+                        }
+                    }
+                } catch {
+                    closeClient(fileDescriptor: client.fileDescriptor)
+                    return
+                }
                 continue
             }
 
@@ -241,6 +251,7 @@ final class IPCReceiver {
                 return
             }
 
+            if errno == EINTR { continue }
             if errno == EWOULDBLOCK || errno == EAGAIN {
                 return
             }
@@ -248,40 +259,6 @@ final class IPCReceiver {
             logger.error("IPC client read failed, errno=\(errno)")
             closeClient(fileDescriptor: client.fileDescriptor)
             return
-        }
-    }
-
-    private func processPendingData(for client: IPCClientConnection) {
-        while client.pendingData.count >= 16 {
-            let width = Int(readUInt32LE(from: client.pendingData, at: 0))
-            let height = Int(readUInt32LE(from: client.pendingData, at: 4))
-            let timestampNanoseconds = readUInt64LE(from: client.pendingData, at: 8)
-
-            guard let payloadSize = Self.nv12PayloadSize(width: width, height: height) else {
-                client.pendingData.removeFirst(16)
-                continue
-            }
-
-            let packetSize = 16 + payloadSize
-            guard client.pendingData.count >= packetSize else {
-                return
-            }
-
-            let payload = Data(client.pendingData[16..<packetSize])
-            client.pendingData.removeFirst(packetSize)
-
-            let packet = NV12FramePacket(
-                width: width,
-                height: height,
-                timestampNanoseconds: timestampNanoseconds,
-                payload: payload
-            )
-
-            guard let sampleBuffer = makeSampleBuffer(from: packet) else {
-                continue
-            }
-
-            onSampleBuffer?(sampleBuffer)
         }
     }
 
@@ -308,7 +285,7 @@ final class IPCReceiver {
             return nil
         }
 
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else { return nil }
         defer {
             CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
         }
@@ -370,6 +347,7 @@ final class IPCReceiver {
         let yDestinationRowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
         let uvDestinationRowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
 
+        guard yDestinationRowBytes >= width, uvDestinationRowBytes >= width else { return false }
         return payload.withUnsafeBytes { payloadBuffer in
             guard let sourceBase = payloadBuffer.baseAddress else {
                 return false
@@ -378,14 +356,14 @@ final class IPCReceiver {
             for row in 0..<height {
                 let source = sourceBase.advanced(by: row * width)
                 let destination = yDestination.advanced(by: row * yDestinationRowBytes)
-                memcpy(destination, source, min(width, yDestinationRowBytes))
+                memcpy(destination, source, width)
             }
 
             let uvOffset = width * height
             for row in 0..<(height / 2) {
                 let source = sourceBase.advanced(by: uvOffset + row * width)
                 let destination = uvDestination.advanced(by: row * uvDestinationRowBytes)
-                memcpy(destination, source, min(width, uvDestinationRowBytes))
+                memcpy(destination, source, width)
             }
 
             return true
@@ -398,6 +376,7 @@ final class IPCReceiver {
         }
 
         client.readSource?.cancel()
+        if clients.isEmpty { onDisconnect?() }
     }
 
     private static func makeSocketURL(forAppGroupIdentifier appGroupIdentifier: String) throws -> URL {
@@ -417,64 +396,18 @@ final class IPCReceiver {
         }
     }
 
-    private static func nv12PayloadSize(width: Int, height: Int) -> Int? {
-        let legalDimensions: Set<FrameDimensions> = [
-            FrameDimensions(width: 640, height: 480),
-            FrameDimensions(width: 1280, height: 720),
-            FrameDimensions(width: 1920, height: 1080),
-            FrameDimensions(width: 2560, height: 1440),
-            FrameDimensions(width: 3840, height: 2160),
-        ]
-        guard
-            width % 2 == 0,
-            height % 2 == 0,
-            legalDimensions.contains(FrameDimensions(width: width, height: height))
-        else { return nil }
-        let lumaSamples = Int64(width) * Int64(height)
-        let totalSamples = lumaSamples + lumaSamples / 2
-        guard
-            totalSamples > 0,
-            totalSamples <= 12_441_600,
-            totalSamples <= Int64(Int.max)
-        else { return nil }
-        return Int(totalSamples)
-    }
-
     private static func presentationTimestamp(fromNanoseconds nanoseconds: UInt64) -> CMTime {
-        guard nanoseconds > 0 else {
+        guard nanoseconds > 0, nanoseconds <= UInt64(Int64.max) else {
             return CMClockGetTime(CMClockGetHostTimeClock())
         }
 
         return CMTime(value: Int64(nanoseconds), timescale: 1_000_000_000)
     }
-
-    private func readUInt32LE(from data: Data, at offset: Int) -> UInt32 {
-        UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
-    }
-
-    private func readUInt64LE(from data: Data, at offset: Int) -> UInt64 {
-        UInt64(data[offset])
-            | (UInt64(data[offset + 1]) << 8)
-            | (UInt64(data[offset + 2]) << 16)
-            | (UInt64(data[offset + 3]) << 24)
-            | (UInt64(data[offset + 4]) << 32)
-            | (UInt64(data[offset + 5]) << 40)
-            | (UInt64(data[offset + 6]) << 48)
-            | (UInt64(data[offset + 7]) << 56)
-    }
-}
-
-private struct FrameDimensions: Hashable {
-    let width: Int
-    let height: Int
 }
 
 private final class IPCClientConnection {
     let fileDescriptor: Int32
-    var pendingData = Data()
+    var reader = FramePacketReader()
     var readSource: DispatchSourceRead?
 
     init(fileDescriptor: Int32) {

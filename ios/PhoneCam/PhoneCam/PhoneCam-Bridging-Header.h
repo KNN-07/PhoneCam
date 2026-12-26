@@ -11,6 +11,12 @@ bool phonecam_send_video_frame(const uint8_t *data, size_t len, uint64_t pts,
                                bool is_keyframe);
 bool phonecam_transport_init(const char *host, uint16_t port,
                              const char *video_config_json);
+// Reserve in request order, then run one blocking init on a worker. A new
+// reservation or shutdown cancels both queued and in-flight attempts.
+uint64_t phonecam_transport_reserve(void);
+bool phonecam_transport_init_wifi(uint64_t request, const char *host,
+                                  uint16_t port, const char *video_config_json);
+bool phonecam_transport_init_usb(uint64_t request, const char *video_config_json);
 void phonecam_transport_shutdown(void);
 bool phonecam_transport_is_connected(void);
 char *phonecam_poll_control_command_json(void);

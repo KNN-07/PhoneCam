@@ -35,6 +35,10 @@ Frame Format:
 [N bytes]  NV12 pixel data (width * height * 1.5 bytes)
 ```
 
+The extension sends a 16-byte format event when the desktop connects and when the
+selected format changes. It contains `PCFM`, little-endian 32-bit width and height,
+one byte for frames per second, one zero byte for NV12, and two reserved zero bytes.
+
 ## Requirements
 
 - macOS 12.3 or later (CMIO Camera Extensions require 12.3+)
@@ -94,6 +98,15 @@ The extension reads configuration from `Info.plist`:
 
 ## Testing
 
+Run the packet reader regression test from this directory with Swift and Foundation.
+
+```sh
+swiftc PhoneCamDriver/FramePacketReader.swift tests/main.swift -o /tmp/phonecam-packet-test
+/tmp/phonecam-packet-test
+```
+
+To test the installed extension, follow these steps.
+
 1. Build and run the PhoneCam desktop app
 2. Enable the Camera Extension when prompted
 3. Open FaceTime or Photo Booth
@@ -112,7 +125,7 @@ The extension reads configuration from `Info.plist`:
 ### No Video
 
 - Verify IPC socket path is accessible
-- Check that Tauri app has created the socket
+- Check that the extension created the socket and the Tauri app connected
 - Review extension logs in Console.app
 
 ### Build Errors

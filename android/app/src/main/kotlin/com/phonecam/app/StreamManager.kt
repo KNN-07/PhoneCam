@@ -1,8 +1,7 @@
 package com.phonecam.app
 
-import android.media.MediaCodecInfo
-import android.media.MediaCodecList
-import android.media.MediaFormat
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.Size
 import androidx.camera.core.ImageProxy
@@ -13,9 +12,9 @@ import com.sun.jna.NativeLong
 import com.sun.jna.Pointer
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.InetAddress
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.Future
 
 enum class StreamResolution(
     val width: Int,
@@ -72,7 +71,7 @@ data class StreamProfile(
 }
 
 data class StreamConfig(
-    val endpointHost: String = "10.0.2.2",
+    val endpointHost: String = "",
     val endpointPort: Int = 7878,
     val resolution: StreamResolution = StreamResolution.HD_720P,
     val bitRateOverride: Int? = null,
@@ -93,73 +92,55 @@ class StreamManager(
     private val config: StreamConfig,
     private val onStatus: (String) -> Unit = {},
 ) {
-    @Volatile
-    private var activeResolution = config.resolution
-    @Volatile
-    private var activeFps = config.fps
-    @Volatile
-    private var activeCodec = config.codec
-    @Volatile
-    private var encoder = createEncoder(activeCodec, activeResolution, activeFps)
-
-    private fun createEncoder(
-        codec: VideoCodec,
-        resolution: StreamResolution,
-        fps: Int,
-    ) =
-        VideoEncoder(
-            codec = codec,
-            width = resolution.width,
-            height = resolution.height,
-            bitRate = bitrateFor(codec, resolution, fps, config.bitRateOverride),
-            frameRate = fps,
-            onNalUnitReady = ::onNalUnit,
-        )
-    private fun activeProfile(): StreamProfile =
-        StreamProfile(
-            codec = activeCodec,
-            width = activeResolution.width,
-            height = activeResolution.height,
-            fps = activeFps,
-        )
-
-    @Volatile
-    private var availableProfiles: List<StreamProfile> = listOf(activeProfile())
-
-    private fun supportedProfiles(): List<StreamProfile> = availableProfiles
-
-
-    @Volatile
-    private var started = false
-    @Volatile
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var active = StreamProfile(
+        config.codec, config.resolution.width, config.resolution.height, config.fps,
+    )
+    @Volatile private var encoder = createEncoder(active)
+    @Volatile private var started = false
+    @Volatile private var paused = true
+    @Volatile private var connected = false
+    @Volatile private var connectionGeneration = 0L
+    private var availableProfiles: List<StreamProfile> = emptyList()
     private var isFrontCamera = false
-    @Volatile
-    private var commandPoller: ScheduledExecutorService? = null
-    @Volatile
-    private var switchInProgress = false
-    @Volatile
-    private var cameraController: CameraController? = null
-    @Volatile
-    private var previewView: PreviewView? = null
-    @Volatile
+    private lateinit var cameraController: CameraController
+    private lateinit var previewView: PreviewView
     private var onCameraStateChanged: ((Boolean) -> Unit)? = null
+    private var capabilitiesDirty = false
 
-    private val cameraSwitchLock = Any()
+    private fun createEncoder(profile: StreamProfile): VideoEncoder {
+        val resolution = StreamResolution.entries.first {
+            it.width == profile.width && it.height == profile.height
+        }
+        return VideoEncoder(
+            codec = profile.codec,
+            width = profile.width,
+            height = profile.height,
+            bitRate = bitrateFor(profile.codec, resolution, profile.fps, config.bitRateOverride),
+            frameRate = profile.fps,
+            onNalUnitReady = { bytes, pts, keyframe ->
+                if (connected && !paused && started &&
+                    !RustBridge.sendVideoFrame(bytes, pts, profile, keyframe)
+                ) {
+                    encoder.requestKeyFrame()
+                }
+            },
+        )
+    }
 
-    fun registerCameraPipeline(
-        cameraController: CameraController,
-        previewView: PreviewView,
-    ) {
+    private fun profilesFor(front: Boolean): List<StreamProfile> {
+        val encoders = VideoEncoder.encoders()
+        return intersectProfiles(cameraController.discoverExactCaptureProfiles(front)) { profile, bitrate ->
+            val rate = config.bitRateOverride?.coerceIn(MIN_BITRATE_OVERRIDE, MAX_BITRATE_OVERRIDE) ?: bitrate
+            encoders.any { VideoEncoder.supports(it, profile, rate) }
+        }
+    }
+
+    fun registerCameraPipeline(cameraController: CameraController, previewView: PreviewView) {
         this.cameraController = cameraController
         this.previewView = previewView
-        this.isFrontCamera = cameraController.isUsingFrontCamera()
-        availableProfiles =
-            discoverSupportedProfiles(cameraController.discoverExactCaptureProfiles())
-                .ifEmpty { listOf(activeProfile()) }
-        require(activeProfile() in availableProfiles) {
-            "Startup profile ${activeProfile()} is unsupported by the camera and hardware encoders"
-        }
-        notifyCameraStateChanged(this.isFrontCamera)
+        cameraController.onStarted = ::onCameraStarted
+        cameraController.onStartFailed = ::stop
     }
 
     fun setOnCameraStateChanged(listener: (Boolean) -> Unit) {
@@ -167,354 +148,267 @@ class StreamManager(
         listener(isFrontCamera)
     }
 
+    @Synchronized
     fun start() {
-        if (started) {
-            return
-        }
-
-        val connected =
-            RustBridge.initializeTransport(
-                config.endpointHost,
-                config.endpointPort,
-                activeProfile(),
-                supportedProfiles(),
-            )
-        if (!connected) {
-            onStatus("Transport connection failed. Camera preview/encoding still active.")
-        } else {
-            onStatus("Connected to transport ${config.endpointHost}:${config.endpointPort}")
-        }
-
-        encoder.start()
+        if (started) return
+        check(::cameraController.isInitialized) { "Register the camera pipeline before starting" }
         started = true
-        startCameraControlPolling()
+        if (cameraController.hasBinding()) onCameraStarted(cameraController.isUsingFrontCamera())
     }
 
-    fun stop() {
-        if (!started) {
-            return
+    @Synchronized
+    private fun onCameraStarted(front: Boolean) {
+        if (!started) return
+        // CameraX may select a front-only camera or a different physical device
+        // from CameraManager's first ID. Advertise the bound camera only.
+        availableProfiles = profilesFor(front)
+        require(active in availableProfiles) { "Startup profile $active is unsupported" }
+        paused = false
+        isFrontCamera = front
+        notifyCameraStateChanged(front)
+        if (config.endpointHost.isNotBlank()) {
+            beginConnection(config.endpointHost) { config.endpointPort }
+        } else {
+            onStatus("Camera ready. Choose a desktop to connect.")
         }
+        main.removeCallbacks(poll)
+        main.post(poll)
+    }
 
+    @Synchronized
+    fun stop() {
+        if (!started) return
         started = false
-        stopCameraControlPolling()
-        synchronized(cameraSwitchLock) {
-            switchInProgress = false
-        }
-        runCatching {
-            encoder.stop()
-        }.onFailure {
-            Log.w(TAG, "Failed stopping encoder", it)
-        }
-        RustBridge.shutdownTransport()
+        paused = true
+        main.removeCallbacks(poll)
+        disconnect()
+        cameraController.stop()
         isFrontCamera = false
-        notifyCameraStateChanged(isFrontCamera)
+        notifyCameraStateChanged(false)
         onStatus("Streaming stopped")
     }
 
-    fun reconnect(
-        host: String,
-        port: Int,
-    ): Boolean {
-        if (host.isBlank()) {
-            return false
-        }
-
-        val safePort = port.coerceIn(1, 65535)
-        val connected =
-            RustBridge.reconnectTransport(
-                host.trim(),
-                safePort,
-                activeProfile(),
-                supportedProfiles(),
-            )
-        if (connected) {
-            onStatus("Connected to transport ${host.trim()}:$safePort")
-        } else {
-            onStatus("Unable to connect to transport ${host.trim()}:$safePort")
-        }
-        return connected
+    // The transport is process-wide. Queue shutdown behind any outstanding
+    // connect, including one from a previous Activity instance.
+    @Synchronized
+    fun disconnect() {
+        connected = false
+        connectionGeneration++
+        encoder.stop()
+        transportExecutor.execute { RustBridge.shutdownTransport() }
     }
+
+    // Reserve the generation before returning to the UI. Open USB only when the
+    // transport worker is ready to connect to its one-shot listener.
+    @Synchronized
+    internal fun beginConnection(host: String, port: () -> Int): Future<Boolean>? {
+        if (!started || paused || host.isBlank()) return null
+        val generation = ++connectionGeneration
+        connected = false
+        // Drop any queued pictures from the previous peer before starting a
+        // fresh GOP. No camera frames are submitted during connection setup.
+        encoder.stop()
+        encoder = createEncoder(active)
+        val profile = active
+        val profiles = availableProfiles
+        capabilitiesDirty = false
+        return transportExecutor.submit<Boolean> {
+            synchronized(this) {
+                if (generation != connectionGeneration) return@submit false
+                try {
+                    encoder.start()
+                } catch (error: Exception) {
+                    RustBridge.shutdownTransport()
+                    onStatus("Could not start encoder: ${error.message}")
+                    return@submit false
+                }
+            }
+            val result = try {
+                val endpointPort = port()
+                require(endpointPort in 1..65535)
+                RustBridge.reconnectTransport(host.trim(), endpointPort, profile, profiles)
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not open transport", error)
+                RustBridge.shutdownTransport()
+                false
+            }
+            synchronized(this) {
+                if (generation != connectionGeneration) return@submit false
+                connected = result
+                if (result) encoder.requestKeyFrame() else encoder.stop()
+                onStatus(if (result) "Connected to desktop" else "Unable to connect to desktop")
+            }
+            result
+        }
+    }
+
+    fun reconnect(host: String, port: Int): Boolean = beginConnection(host) { port }?.get() ?: false
 
     fun handleCameraFrame(imageProxy: ImageProxy) {
         try {
-            if (!started) {
-                return
-            }
-
-            encoder.encode(imageProxy)
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to encode/send frame", t)
-            onStatus("Frame pipeline error: ${t.message ?: "unknown"}")
+            val session = encoder
+            if (started && !paused && connected) session.encode(imageProxy)
+        } catch (error: Exception) {
+            Log.e(TAG, "Failed to encode/send frame", error)
+            encoder.requestKeyFrame()
+            onStatus("Frame pipeline error: ${error.message ?: "unknown"}")
         } finally {
             imageProxy.close()
         }
     }
 
-    fun targetResolution(): Size = Size(activeResolution.width, activeResolution.height)
+    fun targetResolution(): Size = active.let { Size(it.width, it.height) }
 
-    fun targetFps(): Int = activeFps
+    fun targetFps(): Int = active.fps
 
-    private fun notifyCameraStateChanged(frontCamera: Boolean) {
-        runCatching {
-            onCameraStateChanged?.invoke(frontCamera)
-        }.onFailure {
-            Log.w(TAG, "Camera state listener failed", it)
-        }
+    fun isConnected(): Boolean = connected
+
+    private fun notifyCameraStateChanged(front: Boolean) {
+        runCatching { onCameraStateChanged?.invoke(front) }
+            .onFailure { Log.w(TAG, "Camera state listener failed", it) }
     }
 
-    private fun startCameraControlPolling() {
-        stopCameraControlPolling()
-
-        commandPoller =
-            Executors.newSingleThreadScheduledExecutor().also { executor ->
-                executor.scheduleAtFixedRate(
-                    {
-                        if (!started) {
-                            return@scheduleAtFixedRate
-                        }
-
-                        when (val command = RustBridge.pollControlCommand() ?: return@scheduleAtFixedRate) {
-                            is RemoteControl.SwitchCamera -> handleRemoteCameraSwitch(command.front)
-                            RemoteControl.RequestKeyframe -> encoder.requestKeyFrame()
-                            is RemoteControl.ConfigureStream -> {
-                                handleRemoteStreamConfiguration(command.requestId, command.profile)
-                            }
-                        }
-                    },
-                    0,
-                    CAMERA_CONTROL_POLL_INTERVAL_MS,
-                    TimeUnit.MILLISECONDS,
-                )
-            }
-    }
-
-    private fun stopCameraControlPolling() {
-        commandPoller?.shutdownNow()
-        commandPoller = null
-    }
-
-    private fun handleRemoteCameraSwitch(requestFrontCamera: Boolean) {
-        if (!started) {
-            return
-        }
-
-        synchronized(cameraSwitchLock) {
-            if (switchInProgress) {
-                return
-            }
-            switchInProgress = true
-        }
-
-        try {
-            performRemoteCameraSwitch(requestFrontCamera)
-        } finally {
-            synchronized(cameraSwitchLock) {
-                switchInProgress = false
-            }
-        }
-    }
-
-    private fun performRemoteCameraSwitch(requestFrontCamera: Boolean) {
-        val controller = cameraController
-        val preview = previewView
-        if (controller == null || preview == null) {
-            onStatus("Camera switch requested before camera pipeline initialization")
-            return
-        }
-
-        if (requestFrontCamera == isFrontCamera) {
-            return
-        }
-
-        onStatus("Switching to ${if (requestFrontCamera) "front" else "back"} camera…")
-
-        runCatching {
-            encoder.stop()
-        }.onFailure {
-            Log.w(TAG, "Failed to pause encoder for camera switch", it)
-        }
-
-        val actualFrontCamera =
-            runCatching {
-                controller.switchCamera(
-                    useFrontCamera = requestFrontCamera,
-                    previewView = preview,
-                    targetResolution = targetResolution(),
-                    targetFps = targetFps(),
-                    onFrame = ::handleCameraFrame,
-                )
-            }.onFailure {
-                Log.e(TAG, "Camera switch failed", it)
-            }.getOrNull()
-
-        if (actualFrontCamera == null) {
-            runCatching {
-                encoder.start()
-                encoder.requestKeyFrame()
-            }.onFailure {
-                Log.e(TAG, "Failed to recover encoder after camera switch failure", it)
-            }
-            onStatus("Camera switch failed")
-            return
-        }
-
-        val encoderRestarted =
-            runCatching {
-                encoder.start()
-                encoder.requestKeyFrame()
-            }.onFailure {
-                Log.e(TAG, "Failed to restart encoder after camera switch", it)
-            }.isSuccess
-
-        if (!encoderRestarted) {
-            onStatus("Encoder restart failed after camera switch")
-            return
-        }
-
-        isFrontCamera = actualFrontCamera
-        notifyCameraStateChanged(isFrontCamera)
-
-        if (actualFrontCamera != requestFrontCamera) {
-            onStatus(
-                "Requested ${if (requestFrontCamera) "front" else "back"} camera unavailable; using ${if (actualFrontCamera) "front" else "back"}",
-            )
-        } else {
-            onStatus("Switched to ${if (actualFrontCamera) "front" else "back"} camera")
-        }
-    }
-
-    private fun handleRemoteStreamConfiguration(
-        requestId: Int,
-        profile: StreamProfile,
-    ) {
-        val resolution =
-            StreamResolution.entries.firstOrNull {
-                it.width == profile.width && it.height == profile.height
-            }
-        if (resolution == null ||
-            profile.fps !in SUPPORTED_FRAME_RATES ||
-            profile !in supportedProfiles()
-        ) {
-            RustBridge.reportConfiguration(requestId, RESULT_UNSUPPORTED, profile)
-            onStatus(
-                "Desktop requested unsupported stream configuration " +
-                    "${profile.codec.wireName} ${profile.width}x${profile.height}@${profile.fps}",
-            )
-            return
-        }
-        if (profile == activeProfile()) {
-            if (RustBridge.reportConfiguration(requestId, RESULT_APPLIED, profile)) {
-                encoder.requestKeyFrame()
-            }
-            return
-        }
-        synchronized(cameraSwitchLock) {
-            if (switchInProgress) {
-                RustBridge.reportConfiguration(requestId, RESULT_UNSUPPORTED, profile)
-                return
-            }
-            switchInProgress = true
-        }
-        try {
-            val applied =
-                configurationCandidates(profile, supportedProfiles())
-                    .firstNotNullOfOrNull { candidate ->
-                        candidate.takeIf { started }?.let(::performRemoteStreamConfiguration)
+    // CameraX binding, control transactions and teardown share the main
+    // thread. No background poller can rebind the camera after stop().
+    private val poll = object : Runnable {
+        override fun run() {
+            synchronized(this@StreamManager) {
+                if (!started) return
+                try {
+                    if (connected && !RustBridge.isConnected()) {
+                        disconnect()
+                        onStatus("Disconnected from desktop")
                     }
-            if (applied != null) {
-                if (RustBridge.reportConfiguration(requestId, RESULT_APPLIED, applied)) {
-                    encoder.requestKeyFrame()
-                    onStatus(
-                        "Streaming ${applied.codec.wireName} " +
-                            "${applied.width}x${applied.height}@${applied.fps}",
-                    )
+                    if (connected) {
+                        if (capabilitiesDirty) updateCapabilities()
+                        when (val command = RustBridge.pollControlCommand()) {
+                            is RemoteControl.SwitchCamera -> switchCamera(command.front)
+                            RemoteControl.RequestKeyframe -> encoder.requestKeyFrame()
+                            is RemoteControl.ConfigureStream -> configure(command.requestId, command.profile)
+                            null -> Unit
+                        }
+                    }
+                } catch (error: Exception) {
+                    Log.e(TAG, "Control command failed", error)
+                    onStatus("Control command failed: ${error.message}")
+                } finally {
+                    if (started) main.postDelayed(this, CAMERA_CONTROL_POLL_INTERVAL_MS)
                 }
-            } else {
-                RustBridge.reportConfiguration(requestId, RESULT_CAPTURE_FAILED, profile)
-            }
-        } finally {
-            synchronized(cameraSwitchLock) {
-                switchInProgress = false
             }
         }
     }
 
-    private fun performRemoteStreamConfiguration(profile: StreamProfile): StreamProfile? {
-        val controller = cameraController
-        val preview = previewView
-        if (controller == null || preview == null) {
-            onStatus("Stream configuration requested before camera pipeline initialization")
-            return null
+    private fun updateCapabilities() {
+        capabilitiesDirty = !RustBridge.updateVideoCapabilities(availableProfiles)
+    }
+
+    private fun bind(front: Boolean, profile: StreamProfile) {
+        cameraController.switchCamera(
+            front, previewView, Size(profile.width, profile.height), profile.fps, ::handleCameraFrame,
+        )
+    }
+
+    private fun switchCamera(front: Boolean) {
+        if (isFrontCamera == front) return
+        val profiles = profilesFor(front)
+        if (active !in profiles) {
+            onStatus("Requested camera does not support the active profile")
+            return
         }
-        val resolution =
-            StreamResolution.entries.firstOrNull {
-                it.width == profile.width && it.height == profile.height
-            } ?: return null
-        val previousProfile = activeProfile()
-        val previousEncoder = encoder
-        val candidate = createEncoder(profile.codec, resolution, profile.fps)
-        runCatching { previousEncoder.stop() }
-        val configured =
-            runCatching {
-                controller.switchCamera(
-                    useFrontCamera = isFrontCamera,
-                    previewView = preview,
-                    targetResolution = Size(profile.width, profile.height),
-                    targetFps = profile.fps,
-                    onFrame = ::handleCameraFrame,
-                )
-                candidate.start()
-            }.onFailure {
-                Log.e(TAG, "Failed to apply remote stream configuration", it)
-            }.isSuccess
-        if (configured) {
-            activeCodec = profile.codec
-            activeResolution = resolution
-            activeFps = profile.fps
-            encoder = candidate
-            return profile
+        paused = true
+        try {
+            bind(front, active)
+            isFrontCamera = front
+            availableProfiles = profiles
+            updateCapabilities()
+            notifyCameraStateChanged(front)
+            onStatus("Switched to ${if (front) "front" else "back"} camera")
+        } catch (error: Exception) {
+            if (!cameraController.hasBinding()) {
+                stop()
+                onStatus("Camera switch failed and the previous camera could not be restored")
+                return
+            }
+            onStatus("Camera switch failed: ${error.message}")
+        } finally {
+            encoder.requestKeyFrame()
+            paused = !started
+        }
+    }
+
+    private fun configure(id: Int, requested: StreamProfile) {
+        val candidates = configurationCandidates(requested, availableProfiles).filter(RustBridge::peerSupports)
+        if (requested !in candidates) {
+            RustBridge.reportConfiguration(id, RESULT_UNSUPPORTED, requested)
+            return
+        }
+        val previous = active
+        if (previous == requested) {
+            if (RustBridge.reportConfiguration(id, RESULT_APPLIED, previous)) encoder.requestKeyFrame()
+            return
         }
 
-        runCatching { candidate.stop() }
-        availableProfiles = availableProfiles - profile
-        RustBridge.updateVideoCapabilities(availableProfiles)
-        val restoredResolution =
-            StreamResolution.entries.first {
-                it.width == previousProfile.width && it.height == previousProfile.height
+        paused = true
+        val captureChanged = previous.copy(codec = requested.codec) != requested
+        var committed = false
+        var rebound = false
+        var failure = RESULT_CAPTURE_FAILED
+        try {
+            if (captureChanged) {
+                bind(isFrontCamera, requested)
+                rebound = true
             }
-        val restored =
-            runCatching {
-                controller.switchCamera(
-                    useFrontCamera = isFrontCamera,
-                    previewView = preview,
-                    targetResolution = Size(previousProfile.width, previousProfile.height),
-                    targetFps = previousProfile.fps,
-                    onFrame = ::handleCameraFrame,
-                )
-                val restoredEncoder =
-                    createEncoder(
-                        previousProfile.codec,
-                        restoredResolution,
-                        previousProfile.fps,
-                    )
-                restoredEncoder.start()
-                activeCodec = previousProfile.codec
-                activeResolution = restoredResolution
-                activeFps = previousProfile.fps
-                encoder = restoredEncoder
-                encoder.requestKeyFrame()
-            }.onFailure {
-                Log.e(TAG, "Failed to restore previous stream configuration", it)
-            }.isSuccess
-        if (!restored) {
-            started = false
-            stopCameraControlPolling()
-            runCatching { controller.stop() }
-            onStatus("Terminal stream failure: unable to restore previous configuration")
-            return null
+            // Some devices allow a single hardware encoder. Release the old
+            // session before preparing a candidate, and restart it on rollback.
+            encoder.stop()
+            failure = RESULT_ENCODER_FAILED
+            for (profile in candidates) {
+                val candidate = createEncoder(profile)
+                try {
+                    candidate.start()
+                } catch (error: Exception) {
+                    Log.w(TAG, "Failed to start $profile", error)
+                    if (profile != previous) availableProfiles = availableProfiles - profile
+                    continue
+                }
+                if (!RustBridge.reportConfiguration(id, RESULT_APPLIED, profile)) {
+                    candidate.stop()
+                    break
+                }
+                committed = true
+                active = profile
+                encoder = candidate
+                candidate.requestKeyFrame()
+                if (requested != profile) updateCapabilities()
+                onStatus("Streaming ${profile.codec.wireName} ${profile.width}x${profile.height}@${profile.fps}")
+                return
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not apply $requested", error)
+            if (!rebound && captureChanged) {
+                availableProfiles = availableProfiles.filterNot { it.copy(codec = requested.codec) == requested }
+            }
+        } finally {
+            if (!committed) {
+                val restored = runCatching {
+                    if (rebound || !cameraController.hasBinding()) bind(isFrontCamera, previous)
+                    encoder.start()
+                }.onFailure { Log.e(TAG, "Failed restoring stream", it) }
+                if (restored.isFailure) {
+                    RustBridge.reportConfiguration(id, failure, requested)
+                    stop()
+                    onStatus("Unable to restore previous stream configuration")
+                } else {
+                    encoder.requestKeyFrame()
+                }
+            }
+            paused = !started
         }
-        onStatus("Unable to apply stream configuration; restored previous settings")
-        return null
+        if (started) {
+            RustBridge.reportConfiguration(id, failure, requested)
+            updateCapabilities()
+            onStatus("Unable to apply stream configuration. Restored previous settings.")
+        }
     }
 
     private fun bitrateFor(
@@ -527,25 +421,18 @@ class StreamManager(
         return override?.coerceIn(MIN_BITRATE_OVERRIDE, MAX_BITRATE_OVERRIDE) ?: default
     }
 
-    private fun onNalUnit(
-        nalUnit: ByteArray,
-        ptsUs: Long,
-        isKeyframe: Boolean,
-    ) {
-        val accepted = RustBridge.sendVideoFrame(nalUnit, ptsUs, activeProfile(), isKeyframe)
-        if (!accepted && isKeyframe) {
-            encoder.requestKeyFrame()
-        }
-    }
-
-    private interface PhoneCamRustLib : Library {
+    // Rust bool is one byte. JNA Boolean maps to C int. Android uses ILP32
+    // or LP64, so unsigned NativeLong matches Rust usize on both ABIs.
+    internal interface PhoneCamRustLib : Library {
         fun phonecam_transport_init(
             host: String,
             port: Short,
             videoConfigJson: String,
-        ): Boolean
+        ): Byte
 
         fun phonecam_transport_shutdown()
+
+        fun phonecam_transport_is_connected(): Byte
 
         fun phonecam_send_video_frame(
             data: ByteArray,
@@ -554,8 +441,8 @@ class StreamManager(
             codec: Byte,
             width: Short,
             height: Short,
-            isKeyframe: Boolean,
-        ): Boolean
+            isKeyframe: Byte,
+        ): Byte
 
         fun phonecam_poll_control_command_json(): Pointer?
 
@@ -564,9 +451,9 @@ class StreamManager(
             width: Short,
             height: Short,
             fps: Byte,
-        ): Boolean
+        ): Byte
 
-        fun phonecam_update_video_capabilities(profilesJson: String): Boolean
+        fun phonecam_update_video_capabilities(profilesJson: String): Byte
 
         fun phonecam_report_stream_configuration(
             requestId: Int,
@@ -575,7 +462,7 @@ class StreamManager(
             width: Short,
             height: Short,
             fps: Byte,
-        ): Boolean
+        ): Byte
 
         fun phonecam_parse_qr_code_uri(uri: String): Pointer?
 
@@ -586,6 +473,7 @@ class StreamManager(
 
     private object RustBridge {
         private val lib: PhoneCamRustLib by lazy {
+            check(NativeLong.SIZE == Native.SIZE_T_SIZE)
             Native.load("phonecam_mobile_core", PhoneCamRustLib::class.java)
         }
 
@@ -607,11 +495,13 @@ class StreamManager(
                     .toString()
             val safePort = port.coerceIn(1, 65535)
             return runCatching {
-                lib.phonecam_transport_init(host, safePort.toShort(), configJson)
+                lib.phonecam_transport_init(host, safePort.toShort(), configJson).toInt() != 0
             }.onFailure {
                 Log.e(TAG, "Rust transport init failed", it)
             }.getOrDefault(false)
         }
+
+        fun isConnected(): Boolean = runCatching { lib.phonecam_transport_is_connected().toInt() != 0 }.getOrDefault(false)
 
         fun shutdownTransport() {
             runCatching {
@@ -627,12 +517,11 @@ class StreamManager(
             val json = JSONArray()
             profiles.forEach { json.put(it.toJson()) }
             return runCatching {
-                lib.phonecam_update_video_capabilities(json.toString())
+                lib.phonecam_update_video_capabilities(json.toString()).toInt() != 0
             }.onFailure {
                 Log.w(TAG, "Rust capability update failed", it)
             }.getOrDefault(false)
         }
-
 
         fun reconnectTransport(
             host: String,
@@ -735,6 +624,13 @@ class StreamManager(
             }
         }
 
+        fun peerSupports(profile: StreamProfile): Boolean =
+            runCatching {
+                lib.phonecam_peer_supports_profile(
+                    profile.codec.nativeId, profile.width.toShort(), profile.height.toShort(), profile.fps.toByte(),
+                ).toInt() != 0
+            }.getOrDefault(false)
+
         fun reportConfiguration(
             requestId: Int,
             resultCode: Byte,
@@ -748,7 +644,7 @@ class StreamManager(
                     profile.width.toShort(),
                     profile.height.toShort(),
                     profile.fps.toByte(),
-                )
+                ).toInt() != 0
             }.getOrDefault(false)
 
         fun sendVideoFrame(
@@ -763,13 +659,13 @@ class StreamManager(
             return runCatching {
                 lib.phonecam_send_video_frame(
                     nalUnit,
-                    NativeLong(nalUnit.size.toLong()),
+                    NativeLong(nalUnit.size.toLong(), true),
                     ptsUs,
                     profile.codec.nativeId,
                     profile.width.toShort(),
                     profile.height.toShort(),
-                    isKeyframe,
-                )
+                    if (isKeyframe) 1 else 0,
+                ).toInt() != 0
             }.onFailure {
                 Log.w(TAG, "Rust video frame send failed", it)
             }.getOrDefault(false)
@@ -782,7 +678,8 @@ class StreamManager(
         private const val RESULT_APPLIED: Byte = 0
         private const val RESULT_UNSUPPORTED: Byte = 1
         private const val RESULT_CAPTURE_FAILED: Byte = 2
-        private val SUPPORTED_FRAME_RATES = setOf(15, 30, 60)
+        private const val RESULT_ENCODER_FAILED: Byte = 3
+        private val transportExecutor = Executors.newSingleThreadExecutor()
         private const val MIN_BITRATE_OVERRIDE = 500_000
         private const val MAX_BITRATE_OVERRIDE = 80_000_000
 
@@ -790,6 +687,7 @@ class StreamManager(
             requested: StreamProfile,
             supported: List<StreamProfile>,
         ): List<StreamProfile> {
+            if (requested !in supported) return emptyList()
             val candidates = mutableListOf(requested)
             if (requested.codec == VideoCodec.HEVC) {
                 requested.copy(codec = VideoCodec.H264)
@@ -854,49 +752,18 @@ class StreamManager(
                     ),
                 )
 
-        private fun discoverSupportedProfiles(
-            captureProfiles: Set<Pair<StreamResolution, Int>>,
-        ): List<StreamProfile> {
-            val codecInfos =
-                MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
-                    .asSequence()
-                    .filter(MediaCodecInfo::isEncoder)
-                    .sortedByDescending {
-                        if (android.os.Build.VERSION.SDK_INT >= 29) it.isHardwareAccelerated else true
-                    }.toList()
-            return intersectProfiles(captureProfiles) { profile, bitrate ->
-                val mime =
-                    when (profile.codec) {
-                        VideoCodec.H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
-                        VideoCodec.HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
-                    }
-                codecInfos.any { info ->
-                    mime in info.supportedTypes &&
-                        runCatching {
-                            val capabilities = info.getCapabilitiesForType(mime)
-                            val requiredProfile =
-                                when (profile.codec) {
-                                    VideoCodec.H264 -> setOf(
-                                        MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
-                                        MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
-                                    )
-                                    VideoCodec.HEVC -> setOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
-                                }
-                            capabilities.profileLevels.any { it.profile in requiredProfile } &&
-                                capabilities.videoCapabilities.areSizeAndRateSupported(
-                                    profile.width,
-                                    profile.height,
-                                    profile.fps.toDouble(),
-                                ) &&
-                                bitrate in capabilities.videoCapabilities.bitrateRange
-                        }.getOrDefault(false)
-                }
-            }
-        }
+        // Rust returns numeric IP literals. A QR code or discovery record must never
+        // select a local USB relay or the ADB reverse port as a network desktop.
+        private fun isNetworkPeer(peer: QrConnectionInfo): Boolean =
+            runCatching {
+                val address = InetAddress.getByName(peer.host)
+                !address.isLoopbackAddress && !address.isAnyLocalAddress
+            }.getOrDefault(false)
 
-        fun parseQrConnectionUri(uri: String): QrConnectionInfo? = RustBridge.parseQrConnectionUri(uri)
+        fun parseQrConnectionUri(uri: String): QrConnectionInfo? =
+            RustBridge.parseQrConnectionUri(uri)?.takeIf(::isNetworkPeer)
 
-        fun discoverDesktops(): List<QrConnectionInfo> = RustBridge.discoverDesktops()
+        fun discoverDesktops(): List<QrConnectionInfo> = RustBridge.discoverDesktops().filter(::isNetworkPeer)
     }
 }
 

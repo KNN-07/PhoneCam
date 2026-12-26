@@ -1,6 +1,8 @@
 import AVFoundation
 import VideoToolbox
 import Foundation
+import Combine
+
 enum VideoCodec: String, Codable, CaseIterable {
     case h264
     case hevc
@@ -25,6 +27,7 @@ func streamConfigurationCandidates(
     requested: StreamProfile,
     available: [StreamProfile]
 ) -> [StreamProfile] {
+    guard available.contains(requested) else { return [] }
     var candidates = [requested]
     if requested.codec == .hevc {
         let fallback = StreamProfile(
@@ -39,12 +42,18 @@ func streamConfigurationCandidates(
     }
     return candidates
 }
+
+private extension CaptureProfile {
+    func streamProfile(codec: VideoCodec) -> StreamProfile {
+        let size = resolution.dimensionsU16
+        return StreamProfile(codec: codec, width: size.width, height: size.height, fps: UInt8(fps))
+    }
+}
+
 private struct VideoConfig: Encodable {
     let active_profile: StreamProfile
     let supported_profiles: [StreamProfile]
 }
-
-
 
 final class StreamManager: ObservableObject {
     struct DesktopEndpoint: Identifiable, Equatable {
@@ -57,6 +66,8 @@ final class StreamManager: ObservableObject {
 
     @Published private(set) var statusText = "Idle"
     @Published private(set) var isConnected = false
+    @Published private(set) var isConnecting = false
+    @Published private(set) var isWaitingForUSB = false
     @Published var selectedResolution: CaptureResolution = .p720
     @Published var selectedFps: Int32 = 30
     @Published var selectedCodec: VideoCodec = .h264
@@ -70,20 +81,26 @@ final class StreamManager: ObservableObject {
     private var cameraControlTimer: Timer?
     private var isStreaming = false
     private var cameraSwitchInProgress = false
-    private var endpointHost = "127.0.0.1"
-    private var endpointPort: UInt16 = 7878
+    private enum Destination: Equatable {
+        case wifi(String, UInt16)
+        case usb
 
-    private var committedProfile = StreamProfile(
+        var name: String {
+            switch self {
+            case .wifi(let host, let port): return "\(host):\(port)"
+            case .usb: return "USB"
+            }
+        }
+    }
+    private var destination: Destination?
+
+    private var activeProfile = StreamProfile(
         codec: .h264,
         width: 1280,
         height: 720,
         fps: 30
     )
     private var availableProfiles: [StreamProfile] = []
-
-    private var activeProfile: StreamProfile { committedProfile }
-    private var supportedProfiles: [StreamProfile] { availableProfiles }
-
 
     private struct QrConnectionInfo {
         let host: String
@@ -95,102 +112,110 @@ final class StreamManager: ObservableObject {
         self.cameraController = cameraController
     }
 
+    private static let probeQueue = DispatchQueue(label: "com.phonecam.ios.probes", qos: .userInitiated)
+    private static let transportQueue = DispatchQueue(label: "com.phonecam.ios.transport")
+    private var isStarting = false
+    private var generation: UInt64 = 0
+    private var capabilitiesDirty = false
+    private var cameraProfiles: [AVCaptureDevice.Position: [StreamProfile]] = [:]
+
     deinit {
         connectionStatusTimer?.invalidate()
         cameraControlTimer?.invalidate()
+        encoder?.stop()
+        if isStreaming || isStarting {
+            cameraController.onSampleBuffer = nil
+            cameraController.stopSession()
+            Self.transportQueue.async { phonecam_transport_shutdown() }
+        }
     }
 
-    func startStreaming(host: String = "127.0.0.1", port: UInt16 = 7878) {
-        guard !isStreaming else {
+    func startStreaming(host: String = "", port: UInt16 = 7878) {
+        guard !isStarting, !isStreaming else { return }
+        guard let startupProfile = selectedProfile else {
+            statusText = "Unsupported frame rate"
             return
         }
-
-        endpointHost = host
-        endpointPort = port
-
-        DispatchQueue.main.async {
-            self.statusText = "Requesting camera permission…"
-        }
-
+        destination = host.isEmpty ? nil : .wifi(host, port)
+        isStarting = true
+        generation &+= 1
+        let request = generation
+        statusText = "Requesting camera permission…"
         cameraController.requestAccessAndConfigure(
             resolution: selectedResolution,
             fps: selectedFps
         ) { [weak self] granted in
-            guard let self else {
-                return
-            }
-
+            guard let self, self.generation == request else { return }
             guard granted else {
-                DispatchQueue.main.async {
-                    self.statusText = "Camera permission or requested format unavailable"
-                    self.isConnected = false
-                }
+                self.isStarting = false
+                self.finishConnecting()
+                self.statusText = "Camera permission or requested format unavailable"
                 return
             }
-
-            self.cameraController.onSampleBuffer = { [weak self] sampleBuffer in
-                self?.encoder?.encode(sampleBuffer: sampleBuffer)
-            }
-            self.availableProfiles = self.discoverSupportedProfiles()
-            let dimensions = self.selectedResolution.dimensionsU16
-            let startupProfile = StreamProfile(
-                codec: self.selectedCodec,
-                width: dimensions.width,
-                height: dimensions.height,
-                fps: UInt8(self.selectedFps)
-            )
-            guard
-                self.availableProfiles.contains(startupProfile),
-                let candidate = self.prepareEncoder(for: startupProfile)
-            else {
-                DispatchQueue.main.async {
-                    self.statusText = "Selected camera/encoder profile is unavailable"
-                }
-                return
-            }
-            self.commitEncoder(candidate, profile: startupProfile)
-            self.initializeTransport()
             self.cameraController.startSession()
-            self.startConnectionStatusPolling()
-            self.startCameraControlPolling()
-
-            DispatchQueue.main.async {
-                self.isStreaming = true
-                self.isFrontCamera = self.cameraController.isUsingFrontCamera
-                self.statusText = self.isConnected
-                    ? self.streamingStatusText()
-                    : self.disconnectedStatusText()
+            self.statusText = "Checking camera formats…"
+            let camera = self.cameraController
+            Self.probeQueue.async { [weak self] in
+                let profiles = Self.discoverSupportedProfiles(camera: camera)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == request else { return }
+                    self.isStarting = false
+                    self.cameraProfiles = profiles
+                    self.availableProfiles = profiles[camera.activeCameraPosition] ?? []
+                    guard self.availableProfiles.contains(startupProfile) else {
+                        camera.stopSession()
+                        self.finishConnecting()
+                        self.statusText = "Selected camera/encoder profile is unavailable"
+                        return
+                    }
+                    self.isStreaming = true
+                    self.isFrontCamera = camera.isUsingFrontCamera
+                    self.commitEncoder(self.makeEncoder(for: startupProfile), profile: startupProfile)
+                    self.startConnectionStatusPolling()
+                    self.startCameraControlPolling()
+                    self.initializeTransport()
+                }
             }
         }
     }
 
     func stopStreaming() {
-        guard isStreaming else {
-            return
-        }
-
+        guard isStreaming || isStarting else { return }
+        generation &+= 1
+        isStarting = false
+        isStreaming = false
+        finishConnecting()
+        cameraSwitchInProgress = false
         cameraController.onSampleBuffer = nil
         cameraController.stopSession()
-
         encoder?.stop()
         encoder = nil
-
-        phonecam_transport_shutdown()
-
+        Self.transportQueue.async { phonecam_transport_shutdown() }
         connectionStatusTimer?.invalidate()
         connectionStatusTimer = nil
         stopCameraControlPolling()
-        cameraSwitchInProgress = false
+        isConnected = false
+        destination = nil
+        statusText = "Stopped"
+    }
 
-        DispatchQueue.main.async {
-            self.isStreaming = false
-            self.isConnected = false
-            self.statusText = "Stopped"
-        }
+    private var selectedProfile: StreamProfile? {
+        guard Self.supportedFrameRates.contains(selectedFps) else { return nil }
+        let dimensions = selectedResolution.dimensionsU16
+        return StreamProfile(
+            codec: selectedCodec, width: dimensions.width, height: dimensions.height, fps: UInt8(selectedFps)
+        )
+    }
+
+    private func select(_ profile: StreamProfile) {
+        guard let resolution = CaptureResolution.matching(width: profile.width, height: profile.height) else { return }
+        selectedResolution = resolution
+        selectedFps = Int32(profile.fps)
+        selectedCodec = profile.codec
     }
 
     func setResolution(_ resolution: CaptureResolution) {
-        guard selectedResolution != resolution else {
+        guard !isStarting, !cameraSwitchInProgress, !isConnecting, selectedResolution != resolution else {
             return
         }
 
@@ -204,7 +229,7 @@ final class StreamManager: ObservableObject {
     }
 
     func setFrameRate(_ fps: Int32) {
-        guard Self.supportedFrameRates.contains(fps), selectedFps != fps else {
+        guard !isStarting, !cameraSwitchInProgress, !isConnecting, Self.supportedFrameRates.contains(fps), selectedFps != fps else {
             return
         }
 
@@ -217,7 +242,7 @@ final class StreamManager: ObservableObject {
     }
 
     func setCodec(_ codec: VideoCodec) {
-        guard selectedCodec != codec else { return }
+        guard !isStarting, !cameraSwitchInProgress, !isConnecting, selectedCodec != codec else { return }
         selectedCodec = codec
         guard isStreaming else { return }
         reconfigureActiveCapture()
@@ -231,197 +256,173 @@ final class StreamManager: ObservableObject {
         isDiscovering = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let endpoints = Self.readDiscoveredDesktops(timeoutMs: 3_000)
-            DispatchQueue.main.async {
-                self?.discoveredDesktops = endpoints
-                self?.isDiscovering = false
-                if endpoints.isEmpty {
-                    self?.statusText = "No desktops found; scan the desktop QR code"
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.discoveredDesktops = endpoints
+                self.isDiscovering = false
+                if endpoints.isEmpty && !self.isConnected && !self.isConnecting && self.destination != .usb {
+                    self.statusText = "No desktops found; scan the desktop QR code"
                 }
             }
         }
     }
 
     func connect(to desktop: DesktopEndpoint) {
-        endpointHost = desktop.host
-        endpointPort = desktop.port
+        guard !desktop.host.isEmpty, desktop.port != 0 else { return }
+        connect(.wifi(desktop.host, desktop.port))
+    }
 
-        if isStreaming {
-            phonecam_transport_shutdown()
-            let connected = initializeTransport()
-            statusText = connected
-                ? "Connected to \(desktop.name)"
-                : "Unable to connect to \(desktop.name)"
-        } else {
-            startStreaming(host: desktop.host, port: desktop.port)
+    func connectUSB() {
+        connect(.usb)
+    }
+
+    private func connect(_ target: Destination) {
+        guard !cameraSwitchInProgress else { return }
+        if !isStreaming && !isStarting {
+            startStreaming()
+            guard isStreaming || isStarting else { return }
         }
+        destination = target
+        isWaitingForUSB = target == .usb
+        isConnecting = true
+        if isStreaming { initializeTransport() }
+    }
+
+    func cancelUSB() {
+        guard destination == .usb else { return }
+        disconnect()
+    }
+
+    func disconnect() {
+        destination = nil
+        finishConnecting()
+        // A pending camera start can now finish in preview-only mode.
+        guard isStreaming else { return }
+        generation &+= 1
+        Self.transportQueue.async { phonecam_transport_shutdown() }
+        isConnected = false
+        attachEncoder()
+        statusText = disconnectedStatusText()
+    }
+
+    private func finishConnecting() {
+        isWaitingForUSB = false
+        isConnecting = false
     }
 
     private func reconfigureActiveCapture() {
-        let dimensions = selectedResolution.dimensionsU16
-        let profile = StreamProfile(
-            codec: selectedCodec,
-            width: dimensions.width,
-            height: dimensions.height,
-            fps: UInt8(selectedFps)
-        )
-        applyProfile(profile, requestID: 0, requirePeerSupport: true)
+        guard let profile = selectedProfile else { select(activeProfile); return }
+        applyProfile(profile, requestID: 0, remote: false)
     }
 
     private func applyProfile(
         _ requested: StreamProfile,
         requestID: UInt32,
-        requirePeerSupport: Bool
+        remote: Bool
     ) {
-        guard !cameraSwitchInProgress, availableProfiles.contains(requested) else {
-            reportConfiguration(requestID: requestID, result: 1, profile: requested)
-            return
-        }
-        if requirePeerSupport, isConnected,
-           !phonecam_peer_supports_profile(
-               requested.codec.nativeID,
-               requested.width,
-               requested.height,
-               requested.fps
-           ) {
-            selectedResolution = CaptureResolution.matching(
-                width: activeProfile.width,
-                height: activeProfile.height
-            ) ?? .p720
-            selectedFps = Int32(activeProfile.fps)
-            return
-        }
-        guard let resolution = CaptureResolution.matching(
-            width: requested.width,
-            height: requested.height
-        ) else {
-            reportConfiguration(requestID: requestID, result: 1, profile: requested)
+        let needsReport = remote || isConnected
+        let candidates = streamConfigurationCandidates(requested: requested, available: availableProfiles)
+            .filter { !needsReport || phonecam_peer_supports_profile($0.codec.nativeID, $0.width, $0.height, $0.fps) }
+        guard !cameraSwitchInProgress, !isConnecting, candidates.contains(requested),
+              let resolution = CaptureResolution.matching(width: requested.width, height: requested.height)
+        else {
+            select(activeProfile)
+            if remote { reportConfiguration(requestID: requestID, result: 1, profile: requested) }
+            statusText = "Requested profile unavailable"
             return
         }
 
         cameraSwitchInProgress = true
         let previous = activeProfile
-        var applied = requested
-        var candidate: VideoEncoder?
-        for possible in streamConfigurationCandidates(
-            requested: requested,
-            available: availableProfiles
-        ) {
-            if let prepared = prepareEncoder(for: possible) {
-                candidate = prepared
-                applied = possible
-                break
-            }
-        }
-        guard let candidate else {
-            availableProfiles.removeAll { $0 == requested }
-            updateCapabilities()
-            reportConfiguration(requestID: requestID, result: 2, profile: requested)
-            cameraSwitchInProgress = false
-            return
-        }
-
+        // Detach and drain the old session before changing the transport profile.
+        // This also frees the hardware encoder on single-session devices.
+        cameraController.onSampleBuffer = nil
+        encoder?.stop()
         cameraController.stopSession()
         cameraController.requestAccessAndConfigure(
-            resolution: resolution,
-            fps: Int32(applied.fps)
+            resolution: resolution, fps: Int32(requested.fps)
         ) { [weak self] success in
-            guard let self else { return }
-            defer { self.cameraSwitchInProgress = false }
-            guard success else {
-                candidate.stop()
-                self.availableProfiles.removeAll { $0 == requested }
-                self.updateCapabilities()
-                self.reportConfiguration(requestID: requestID, result: 2, profile: requested)
-                self.restoreCapture(profile: previous)
-                return
+            guard let self, self.isStreaming else { return }
+            if success {
+                for profile in candidates {
+                    guard let candidate = self.prepareEncoder(for: profile) else {
+                        if profile != previous { self.availableProfiles.removeAll { $0 == profile } }
+                        continue
+                    }
+                    if needsReport && !self.reportConfiguration(requestID: requestID, result: 0, profile: profile) {
+                        candidate.stop()
+                        break
+                    }
+                    self.commitEncoder(candidate, profile: profile)
+                    if profile != requested { self.updateCapabilities() }
+                    self.resumeCapture()
+                    self.statusText = self.isConnected ? self.streamingStatusText() : self.disconnectedStatusText()
+                    return
+                }
+            } else {
+                self.availableProfiles.removeAll {
+                    $0 != previous && $0.width == requested.width && $0.height == requested.height && $0.fps == requested.fps
+                }
             }
-            self.selectedResolution = resolution
-            self.selectedFps = Int32(applied.fps)
-            self.selectedCodec = applied.codec
-            self.commitEncoder(candidate, profile: applied)
-            self.reportConfiguration(requestID: requestID, result: 0, profile: applied)
-            self.cameraController.startSession()
-            self.encoder?.requestKeyFrame()
-            self.statusText = self.streamingStatusText()
+            if needsReport {
+                self.reportConfiguration(requestID: requestID, result: success ? 3 : 2, profile: requested)
+            }
+            self.updateCapabilities()
+            self.restoreCapture(profile: previous)
         }
+    }
+
+    private func resumeCapture() {
+        cameraSwitchInProgress = false
+        cameraController.startSession()
+        attachEncoder()
     }
 
     private func restoreCapture(profile: StreamProfile) {
-        guard let resolution = CaptureResolution.matching(
-            width: profile.width,
-            height: profile.height
-        ) else { return }
-        selectedResolution = resolution
-        selectedFps = Int32(profile.fps)
-        selectedCodec = profile.codec
-        cameraController.requestAccessAndConfigure(
-            resolution: resolution,
-            fps: Int32(profile.fps)
-        ) { [weak self] success in
-            guard let self else { return }
-            guard success else {
-                self.encoder?.stop()
-                self.isStreaming = false
-                self.statusText = "Terminal stream failure: unable to restore previous configuration"
-                phonecam_transport_shutdown()
+        guard let resolution = CaptureResolution.matching(width: profile.width, height: profile.height) else {
+            stopStreaming()
+            return
+        }
+        select(profile)
+        cameraController.requestAccessAndConfigure(resolution: resolution, fps: Int32(profile.fps)) { [weak self] success in
+            guard let self, self.isStreaming else { return }
+            guard success, let encoder = self.encoder, (try? encoder.start()) != nil else {
+                self.stopStreaming()
+                self.statusText = "Unable to restore previous stream configuration"
                 return
             }
-            self.cameraController.startSession()
-            self.encoder?.requestKeyFrame()
+            self.resumeCapture()
+            self.statusText = "Unable to apply stream configuration. Restored previous settings."
         }
     }
 
-    private func reportConfiguration(
-        requestID: UInt32,
-        result: UInt8,
-        profile: StreamProfile
-    ) {
-        guard isConnected else { return }
-        _ = phonecam_report_stream_configuration(
-            requestID,
-            result,
-            profile.codec.nativeID,
-            profile.width,
-            profile.height,
-            profile.fps
+    @discardableResult
+    private func reportConfiguration(requestID: UInt32, result: UInt8, profile: StreamProfile) -> Bool {
+        phonecam_report_stream_configuration(
+            requestID, result, profile.codec.nativeID, profile.width, profile.height, profile.fps
         )
     }
 
     private func updateCapabilities() {
-        guard let data = try? JSONEncoder().encode(availableProfiles),
+        cameraProfiles[cameraController.activeCameraPosition] = availableProfiles
+        guard isConnected,
+              let data = try? JSONEncoder().encode(availableProfiles),
               let json = String(data: data, encoding: .utf8)
         else { return }
-        json.withCString { _ = phonecam_update_video_capabilities($0) }
+        capabilitiesDirty = !json.withCString { phonecam_update_video_capabilities($0) }
     }
 
     @discardableResult
     func connectUsingQrUri(_ uri: String) -> Bool {
-        guard let qrInfo = parseQrCodeUri(uri) else {
-            DispatchQueue.main.async {
-                self.statusText = "Invalid PhoneCam QR code"
-            }
+        guard !cameraSwitchInProgress, let qrInfo = parseQrCodeUri(uri), qrInfo.port != 0 else {
+            statusText = "Unable to use this QR code"
             return false
         }
-
-        endpointHost = qrInfo.host
-        endpointPort = qrInfo.port
-
-        if isStreaming {
-            phonecam_transport_shutdown()
-            let connected = initializeTransport()
-            DispatchQueue.main.async {
-                self.statusText = connected
-                    ? "Connected to \(qrInfo.name) (\(qrInfo.host):\(qrInfo.port))"
-                    : "Unable to connect to \(qrInfo.name) (\(qrInfo.host):\(qrInfo.port))"
-            }
-            return connected
-        }
-
-        startStreaming(host: qrInfo.host, port: qrInfo.port)
+        connect(to: DesktopEndpoint(name: qrInfo.name, host: qrInfo.host, port: qrInfo.port))
         return true
     }
 
-    private func prepareEncoder(for profile: StreamProfile) -> VideoEncoder? {
+    private func makeEncoder(for profile: StreamProfile) -> VideoEncoder {
         let candidate = VideoEncoder(
             codec: profile.codec,
             width: Int32(profile.width),
@@ -429,9 +430,7 @@ final class StreamManager: ObservableObject {
             fps: Int32(profile.fps),
             bitrate: Self.bitrate(for: profile)
         )
-        candidate.onEncodedNALUnit = { [weak self] nalUnit, ptsUs, isKeyframe in
-            guard let self else { return }
-            let active = self.activeProfile
+        candidate.onEncodedNALUnit = { [weak candidate] nalUnit, ptsUs, isKeyframe in
             let accepted = nalUnit.withUnsafeBytes { rawBuffer -> Bool in
                 guard let baseAddress = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self)
                 else { return false }
@@ -439,19 +438,26 @@ final class StreamManager: ObservableObject {
                     baseAddress,
                     rawBuffer.count,
                     ptsUs,
-                    active.codec.nativeID,
-                    active.width,
-                    active.height,
+                    profile.codec.nativeID,
+                    profile.width,
+                    profile.height,
                     isKeyframe
                 )
             }
-            if !accepted && isKeyframe { self.encoder?.requestKeyFrame() }
+            if !accepted { candidate?.requestKeyFrame() }
         }
-        candidate.onFatalError = { [weak self] error in
+        candidate.onFatalError = { [weak self, weak candidate] error in
             DispatchQueue.main.async {
-                self?.statusText = "Encoder error: \(error)"
+                guard let self, let candidate, self.encoder === candidate, self.isStreaming else { return }
+                self.stopStreaming()
+                self.statusText = "Encoder error: \(error)"
             }
         }
+        return candidate
+    }
+
+    private func prepareEncoder(for profile: StreamProfile) -> VideoEncoder? {
+        let candidate = makeEncoder(for: profile)
         do {
             try candidate.start()
             return candidate
@@ -462,44 +468,84 @@ final class StreamManager: ObservableObject {
     }
 
     private func commitEncoder(_ candidate: VideoEncoder, profile: StreamProfile) {
-        let previous = encoder
-        committedProfile = profile
+        encoder?.stop()
+        activeProfile = profile
         encoder = candidate
-        previous?.stop()
+        select(profile)
     }
 
-
-    @discardableResult
-    private func initializeTransport() -> Bool {
-        guard
-            let configData = try? JSONEncoder().encode(
-                VideoConfig(
-                    active_profile: activeProfile,
-                    supported_profiles: supportedProfiles
-                )
-            ),
-            let configJSON = String(data: configData, encoding: .utf8)
-        else {
-            return false
+    private func attachEncoder() {
+        guard isConnected, let encoder else {
+            cameraController.onSampleBuffer = nil
+            self.encoder?.stop()
+            return
         }
-        let initialized = endpointHost.withCString { hostCString in
-            configJSON.withCString { configCString in
-                phonecam_transport_init(hostCString, endpointPort, configCString)
+        encoder.requestKeyFrame()
+        cameraController.onSampleBuffer = { [weak encoder] sample in
+            encoder?.encode(sampleBuffer: sample)
+        }
+    }
+
+    private func initializeTransport() {
+        guard let destination else {
+            statusText = disconnectedStatusText()
+            return
+        }
+        generation &+= 1
+        let request = generation
+        isConnected = false
+        isConnecting = true
+        cameraController.onSampleBuffer = nil
+        encoder?.stop()
+        let config = VideoConfig(active_profile: activeProfile, supported_profiles: availableProfiles)
+        guard let data = try? JSONEncoder().encode(config),
+              let json = String(data: data, encoding: .utf8) else {
+            Self.transportQueue.async { phonecam_transport_shutdown() }
+            finishConnecting()
+            statusText = "Unable to prepare camera profiles"
+            return
+        }
+        statusText = destination == .usb
+            ? "Waiting up to 40 seconds for the computer to connect over USB…"
+            : "Connecting to \(destination.name)…"
+        // Only reserve and shut down on the serial queue. Rust invalidates the
+        // reservation on stop or replacement, even before the worker starts.
+        Self.transportQueue.async { [weak self] in
+            let token = phonecam_transport_reserve()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let connected = json.withCString { config in
+                    switch destination {
+                    case .usb:
+                        return phonecam_transport_init_usb(token, config)
+                    case .wifi(let host, let port):
+                        return host.withCString { phonecam_transport_init_wifi(token, $0, port, config) }
+                    }
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == request, self.isStreaming else { return }
+                    self.completeTransport(connected, destination: destination)
+                }
             }
         }
+    }
 
-        let connected = initialized && phonecam_transport_is_connected()
-
-        DispatchQueue.main.async {
-            self.isConnected = connected
-            if connected {
-                self.statusText = "Connected to \(self.endpointHost):\(self.endpointPort)"
-            } else {
-                self.statusText = "Unable to connect to \(self.endpointHost):\(self.endpointPort)"
-            }
+    private func completeTransport(_ connected: Bool, destination: Destination) {
+        finishConnecting()
+        capabilitiesDirty = false
+        isConnected = connected && phonecam_transport_is_connected()
+        guard isConnected else {
+            statusText = destination == .usb
+                ? "USB connection failed. Unlock this device, trust the computer, and try iPhone USB again."
+                : "Unable to connect to \(destination.name)"
+            return
         }
-
-        return connected
+        guard let encoder, (try? encoder.start()) != nil else {
+            stopStreaming()
+            statusText = "Unable to start video encoder"
+            return
+        }
+        attachEncoder()
+        statusText = "Connected to \(destination.name)"
     }
 
     private func parseQrCodeUri(_ uri: String) -> QrConnectionInfo? {
@@ -596,7 +642,7 @@ final class StreamManager: ObservableObject {
     }
 
     private func pollCameraControlCommand() {
-        guard isStreaming, !cameraSwitchInProgress, let pointer = phonecam_poll_control_command_json() else {
+        guard isStreaming, isConnected, !isConnecting, !cameraSwitchInProgress, let pointer = phonecam_poll_control_command_json() else {
             return
         }
         defer { phonecam_string_free(pointer) }
@@ -639,7 +685,7 @@ final class StreamManager: ObservableObject {
         guard
             CaptureResolution.matching(width: profile.width, height: profile.height) != nil,
             Self.supportedFrameRates.contains(Int32(profile.fps)),
-            supportedProfiles.contains(profile)
+            availableProfiles.contains(profile)
         else {
             reportConfiguration(requestID: requestID, result: 1, profile: profile)
             statusText = "Desktop requested unsupported stream configuration"
@@ -650,48 +696,29 @@ final class StreamManager: ObservableObject {
             encoder?.requestKeyFrame()
             return
         }
-        applyProfile(profile, requestID: requestID, requirePeerSupport: false)
+        applyProfile(profile, requestID: requestID, remote: true)
     }
 
     private func handleRemoteCameraSwitch(toFront: Bool) {
-        guard isStreaming, !cameraSwitchInProgress else {
+        guard isStreaming, !cameraSwitchInProgress, isFrontCamera != toFront else { return }
+        let target: AVCaptureDevice.Position = toFront ? .front : .back
+        guard let profiles = cameraProfiles[target], profiles.contains(activeProfile) else {
+            statusText = "Requested camera does not support the active profile"
             return
         }
-
         cameraSwitchInProgress = true
-        statusText = "Switching to \(toFront ? "front" : "back") camera…"
-
+        cameraController.onSampleBuffer = nil
         cameraController.stopSession()
-
         cameraController.switchCamera(toFront: toFront) { [weak self] success, actualFront in
-            guard let self else {
+            guard let self, self.isStreaming else { return }
+            guard success, actualFront == toFront else {
+                self.restoreCapture(profile: self.activeProfile)
                 return
             }
-
-            defer {
-                self.cameraSwitchInProgress = false
-            }
-
-            self.cameraController.startSession()
-            self.encoder?.requestKeyFrame()
-            self.availableProfiles =
-                self.discoverSupportedProfiles(
-                    position: actualFront ? .front : .back
-                )
-            self.updateCapabilities()
-
             self.isFrontCamera = actualFront
-
-            guard success else {
-                self.statusText = "Camera switch failed"
-                return
-            }
-
-            if actualFront != toFront {
-                self.statusText = "Requested \(toFront ? "front" : "back") camera unavailable; using \(actualFront ? "front" : "back")"
-                return
-            }
-
+            self.availableProfiles = profiles
+            self.updateCapabilities()
+            self.resumeCapture()
             self.statusText = self.isConnected ? self.streamingStatusText() : self.disconnectedStatusText()
         }
     }
@@ -699,54 +726,58 @@ final class StreamManager: ObservableObject {
     private func startConnectionStatusPolling() {
         connectionStatusTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            let connected = phonecam_transport_is_connected()
-            guard connected != self.isConnected else { return }
-            self.isConnected = connected
-            if connected {
-                self.statusText = self.streamingStatusText()
-            } else if self.isStreaming {
-                self.statusText = self.disconnectedStatusText()
+            guard let self, self.isStreaming, self.isConnected, !self.isConnecting else { return }
+            if !phonecam_transport_is_connected() {
+                self.isConnected = false
+                self.cameraController.onSampleBuffer = nil
+                self.encoder?.stop()
+                self.statusText = self.destination == .usb
+                    ? "USB disconnected. Check the cable and reconnect."
+                    : self.disconnectedStatusText()
+            } else if self.capabilitiesDirty {
+                self.updateCapabilities()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         connectionStatusTimer = timer
     }
 
-    private func discoverSupportedProfiles(
-        position: AVCaptureDevice.Position = .back
-    ) -> [StreamProfile] {
-        cameraController.supportedCaptureProfiles(position: position)
-            .flatMap { capture in
-                VideoCodec.allCases.compactMap { codec -> StreamProfile? in
-                    let dimensions = capture.resolution.dimensionsU16
-                    let profile = StreamProfile(
-                        codec: codec,
-                        width: dimensions.width,
-                        height: dimensions.height,
-                        fps: UInt8(capture.fps)
-                    )
-                    let probe = VideoEncoder(
-                        codec: codec,
-                        width: Int32(profile.width),
-                        height: Int32(profile.height),
-                        fps: Int32(profile.fps),
-                        bitrate: Self.bitrate(for: profile)
-                    )
-                    do {
-                        try probe.start()
-                        probe.stop()
-                        return profile
-                    } catch {
-                        probe.stop()
-                        return nil
-                    }
+    private static func discoverSupportedProfiles(
+        camera: CameraController
+    ) -> [AVCaptureDevice.Position: [StreamProfile]] {
+        let captures: [AVCaptureDevice.Position: Set<CaptureProfile>] = [
+            .front: camera.supportedCaptureProfiles(position: .front),
+            .back: camera.supportedCaptureProfiles(position: .back),
+        ]
+        // Probe each tuple once, with no active session competing for the encoder.
+        // Switching lenses then only needs a lookup on the main thread.
+        let allCaptures = Set(captures.values.flatMap { $0 })
+        var supported = Set<StreamProfile>()
+        for capture in allCaptures {
+            for codec in VideoCodec.allCases {
+                let profile = capture.streamProfile(codec: codec)
+                let probe = VideoEncoder(
+                    codec: codec, width: Int32(profile.width), height: Int32(profile.height),
+                    fps: Int32(profile.fps), bitrate: bitrate(for: profile)
+                )
+                if (try? probe.start()) != nil { supported.insert(profile) }
+                probe.stop()
+            }
+        }
+        return captures.mapValues { profiles in
+            var result: [StreamProfile] = []
+            for capture in profiles {
+                for codec in VideoCodec.allCases {
+                    let profile = capture.streamProfile(codec: codec)
+                    if supported.contains(profile) { result.append(profile) }
                 }
             }
-            .sorted {
-                (Int($0.width) * Int($0.height), $0.fps, $0.codec.nativeID)
-                    < (Int($1.width) * Int($1.height), $1.fps, $1.codec.nativeID)
+            return result.sorted { lhs, rhs in
+                if lhs.width != rhs.width { return lhs.width < rhs.width }
+                if lhs.fps != rhs.fps { return lhs.fps < rhs.fps }
+                return lhs.codec.nativeID < rhs.codec.nativeID
             }
+        }
     }
 
     static func bitrate(for profile: StreamProfile) -> Int {

@@ -185,6 +185,51 @@ fn sixteen_mib_video_frame_is_accepted() {
 }
 
 #[test]
+fn short_frames_cannot_request_unbounded_nested_allocations() {
+    // The outer frame contains only a type and a bincode length, with no data.
+    let length =
+        bincode::serde::encode_to_vec(MAX_FRAME_BYTES * 2, bincode::config::standard()).unwrap();
+    for kind in [MessageType::StatusUpdate, MessageType::VideoFrame] {
+        let mut frame = ((length.len() + 1) as u32).to_be_bytes().to_vec();
+        frame.push(kind as u8);
+        frame.extend_from_slice(&length);
+        assert!(matches!(
+            decode_frame(&frame),
+            Err(FrameError::Codec(crate::MessageCodecError::Decode(
+                bincode::error::DecodeError::LimitExceeded
+            )))
+        ));
+    }
+}
+
+#[test]
+fn maximum_size_frame_roundtrips_with_compact_varints() {
+    let mut video = VideoFrame {
+        data: Bytes::new(),
+        pts_us: 1,
+        codec: VideoCodec::H264,
+        width: 1280,
+        height: 720,
+        is_keyframe: true,
+    };
+    // Both lengths use bincode's five-byte u32 representation.
+    video.data = Bytes::from(vec![0; 65536]);
+    let overhead = encode_frame(&Message::VideoFrame(video.clone()))
+        .unwrap()
+        .len()
+        - video.data.len()
+        - crate::framing::FRAME_LENGTH_PREFIX_BYTES;
+    video.data = Bytes::from(vec![0; MAX_FRAME_BYTES - overhead]);
+    let message = Message::VideoFrame(video);
+    let encoded = encode_frame(&message).unwrap();
+    assert_eq!(
+        encoded.len(),
+        MAX_FRAME_BYTES + crate::framing::FRAME_LENGTH_PREFIX_BYTES
+    );
+    assert_eq!(decode_frame(&encoded).unwrap(), message);
+}
+
+#[test]
 fn messages_over_thirty_two_mib_are_rejected() {
     let message = Message::VideoFrame(VideoFrame {
         data: Bytes::from(vec![0; MAX_FRAME_BYTES]),

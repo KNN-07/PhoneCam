@@ -3,6 +3,7 @@ use std::{
     ffi::c_void,
     io::{self, ErrorKind},
     ptr::null_mut,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "windows")]
@@ -33,6 +34,10 @@ const ERROR_PATH_NOT_FOUND: i32 = 3;
 const ERROR_SEM_TIMEOUT: i32 = 121;
 #[cfg(target_os = "windows")]
 const ERROR_PIPE_BUSY: i32 = 231;
+#[cfg(target_os = "windows")]
+const ERROR_NO_DATA: i32 = 232;
+#[cfg(target_os = "windows")]
+const PIPE_NOWAIT: u32 = 1;
 
 #[cfg(target_os = "windows")]
 type Handle = *mut c_void;
@@ -43,12 +48,16 @@ const INVALID_HANDLE_VALUE: Handle = -1_isize as Handle;
 #[cfg(target_os = "windows")]
 pub struct WindowsDriver {
     pipe: Option<PipeHandle>,
+    format_event: [u8; 16],
 }
 
 #[cfg(target_os = "windows")]
 impl WindowsDriver {
     pub fn new() -> Self {
-        Self { pipe: None }
+        Self {
+            pipe: None,
+            format_event: [0; 16],
+        }
     }
 
     pub fn connect(&mut self) -> io::Result<()> {
@@ -57,7 +66,15 @@ impl WindowsDriver {
         }
 
         let pipe_name = windows_wide_string(PIPE_NAME);
-        self.pipe = Some(connect_named_pipe(&pipe_name)?);
+        let pipe = connect_named_pipe(&pipe_name)?;
+        let mut mode = PIPE_NOWAIT;
+        if unsafe { SetNamedPipeHandleState(pipe.handle, &mut mode, null_mut(), null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // A new DirectShow format requires a new connection. Codec-only changes
+        // and rollbacks must be able to read this same event again.
+        read_exact_from_pipe(&pipe, &mut self.format_event)?;
+        self.pipe = Some(pipe);
 
         Ok(())
     }
@@ -92,22 +109,25 @@ impl WindowsDriver {
         header[4..8].copy_from_slice(&height.to_le_bytes());
         header[8..16].copy_from_slice(&timestamp_ns.to_le_bytes());
 
-        write_all_to_pipe(pipe, &header)?;
-        write_all_to_pipe(pipe, nv12_data)?;
-
-        Ok(())
+        let result =
+            write_all_to_pipe(pipe, &header).and_then(|()| write_all_to_pipe(pipe, nv12_data));
+        if result.is_err() {
+            // The peer may have consumed a partial frame. Start a new byte stream.
+            self.disconnect();
+        }
+        result
     }
 
     pub fn read_format_event(&self) -> io::Result<[u8; 16]> {
-        let pipe = self.pipe.as_ref().ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::NotConnected,
-                "DirectShow named pipe is not connected",
-            )
-        })?;
-        let mut event = [0u8; 16];
-        read_exact_from_pipe(pipe, &mut event)?;
-        Ok(event)
+        self.pipe
+            .as_ref()
+            .map(|_| self.format_event)
+            .ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::NotConnected,
+                    "DirectShow named pipe is not connected",
+                )
+            })
     }
 
     pub fn disconnect(&mut self) {
@@ -131,7 +151,7 @@ fn expected_nv12_payload_len(width: u32, height: u32) -> io::Result<usize> {
         ));
     }
 
-    if width % 2 != 0 || height % 2 != 0 {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "NV12 frame dimensions must be even",
@@ -232,8 +252,16 @@ fn map_connect_error(source: io::Error) -> io::Error {
 
 #[cfg(target_os = "windows")]
 fn write_all_to_pipe(pipe: &PipeHandle, mut bytes: &[u8]) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
     while !bytes.is_empty() {
-        let chunk_len = bytes.len().min(u32::MAX as usize) as u32;
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "DirectShow pipe timed out",
+            ));
+        }
+        // Keep each nonblocking write within the receiver's read size.
+        let chunk_len = bytes.len().min(64 * 1024) as u32;
         let mut bytes_written = 0u32;
 
         let write_result = unsafe {
@@ -255,10 +283,8 @@ fn write_all_to_pipe(pipe: &PipeHandle, mut bytes: &[u8]) -> io::Result<()> {
         }
 
         if bytes_written == 0 {
-            return Err(io::Error::new(
-                ErrorKind::WriteZero,
-                format!("named pipe {PIPE_NAME} returned zero-byte write"),
-            ));
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
         }
 
         bytes = &bytes[bytes_written as usize..];
@@ -269,7 +295,14 @@ fn write_all_to_pipe(pipe: &PipeHandle, mut bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(target_os = "windows")]
 fn read_exact_from_pipe(pipe: &PipeHandle, mut bytes: &mut [u8]) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
     while !bytes.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "DirectShow pipe timed out",
+            ));
+        }
         let mut bytes_read = 0u32;
         let read_ok = unsafe {
             ReadFile(
@@ -281,7 +314,12 @@ fn read_exact_from_pipe(pipe: &PipeHandle, mut bytes: &mut [u8]) -> io::Result<(
             )
         };
         if read_ok == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NO_DATA) {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            return Err(error);
         }
         if bytes_read == 0 {
             return Err(io::Error::new(
@@ -295,6 +333,7 @@ fn read_exact_from_pipe(pipe: &PipeHandle, mut bytes: &mut [u8]) -> io::Result<(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 struct PipeHandle {
     handle: Handle,
 }
@@ -329,6 +368,12 @@ extern "system" {
         template_file: Handle,
     ) -> Handle;
     fn WaitNamedPipeW(named_pipe_name: *const u16, timeout_ms: u32) -> i32;
+    fn SetNamedPipeHandleState(
+        pipe: Handle,
+        mode: *mut u32,
+        max_collection_count: *mut u32,
+        collect_data_timeout: *mut u32,
+    ) -> i32;
     fn ReadFile(
         file: Handle,
         buffer: *mut c_void,

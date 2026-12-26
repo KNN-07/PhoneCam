@@ -15,8 +15,6 @@ final class PhoneCamStreamSource: NSObject, CMIOExtensionStreamSource {
     private let device: CMIOExtensionDevice
     private let streamFormats: [CMIOExtensionStreamFormat]
 
-    private var configuredFrameDuration = CMTime(value: 1, timescale: 30)
-
     init(
         localizedName: String,
         streamID: UUID,
@@ -47,16 +45,6 @@ final class PhoneCamStreamSource: NSObject, CMIOExtensionStreamSource {
         streamFormats
     }
 
-    var activeFormatIndex: Int = 1 {
-        didSet {
-            guard streamFormats.indices.contains(activeFormatIndex) else {
-                activeFormatIndex = min(1, streamFormats.count - 1)
-                return
-            }
-            (device.source as? PhoneCamDeviceSource)?.activeFormatDidChange()
-        }
-    }
-
     var availableProperties: Set<CMIOExtensionProperty> {
         [.streamActiveFormatIndex, .streamFrameDuration]
     }
@@ -64,42 +52,40 @@ final class PhoneCamStreamSource: NSObject, CMIOExtensionStreamSource {
     func streamProperties(
         forProperties properties: Set<CMIOExtensionProperty>
     ) throws -> CMIOExtensionStreamProperties {
+        guard let source = device.source as? PhoneCamDeviceSource else {
+            throw Self.invalidConfiguration()
+        }
+        let configuration = source.streamConfiguration()
         let streamProperties = CMIOExtensionStreamProperties(dictionary: [:])
-
         if properties.contains(.streamActiveFormatIndex) {
-            streamProperties.activeFormatIndex = activeFormatIndex
+            streamProperties.activeFormatIndex = configuration.index
         }
-
         if properties.contains(.streamFrameDuration) {
-            streamProperties.frameDuration = configuredFrameDuration
+            streamProperties.frameDuration = configuration.duration
         }
-
         return streamProperties
     }
 
     func setStreamProperties(_ streamProperties: CMIOExtensionStreamProperties) throws {
-        if let requestedActiveFormatIndex = streamProperties.activeFormatIndex {
-            activeFormatIndex = requestedActiveFormatIndex
+        guard let source = device.source as? PhoneCamDeviceSource else {
+            throw Self.invalidConfiguration()
         }
+        let index = streamProperties.activeFormatIndex
+        let duration = streamProperties.frameDuration
+        if let index, !streamFormats.indices.contains(index) {
+            throw Self.invalidConfiguration()
+        }
+        if let duration {
+            guard duration.isValid, !duration.isIndefinite,
+                  Self.supportedFrameDurations.contains(where: { CMTimeCompare($0, duration) == 0 })
+            else { throw Self.invalidConfiguration() }
+        }
+        // Both values must be valid before changing either or emitting PCFM.
+        source.setStreamConfiguration(index: index, duration: duration)
+    }
 
-        if let requestedFrameDuration = streamProperties.frameDuration {
-            guard
-                requestedFrameDuration.isValid,
-                !requestedFrameDuration.isIndefinite,
-                Self.supportedFrameDurations.contains(where: {
-                    CMTimeCompare($0, requestedFrameDuration) == 0
-                })
-            else {
-                throw NSError(
-                    domain: NSOSStatusErrorDomain,
-                    code: Int(kCMIOHardwareIllegalOperationError)
-                )
-            }
-            configuredFrameDuration = requestedFrameDuration
-            if let deviceSource = device.source as? PhoneCamDeviceSource {
-                deviceSource.setFrameDuration(requestedFrameDuration)
-            }
-        }
+    private static func invalidConfiguration() -> NSError {
+        NSError(domain: NSOSStatusErrorDomain, code: Int(kCMIOHardwareIllegalOperationError))
     }
 
     func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool {

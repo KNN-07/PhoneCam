@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use phonecam_protocol::{
-    framing::encode_frame, Handshake, Message, StatusUpdate, StreamProfile, VideoCodec, VideoFrame,
-    PROTOCOL_VERSION,
+    framing::encode_frame, Disconnect, Handshake, Message, StatusUpdate, StreamProfile, VideoCodec,
+    VideoFrame, PROTOCOL_VERSION,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -35,6 +35,105 @@ fn make_frame(size: usize, pts_us: u64, is_keyframe: bool) -> Message {
         height: 1080,
         is_keyframe,
     })
+}
+
+async fn connected_pair() -> (TransportConnection, TransportConnection) {
+    let server = PhoneCamServer::bind("127.0.0.1:0", handshake("desktop", None))
+        .await
+        .unwrap();
+    let (client, server) = tokio::join!(
+        PhoneCamClient::connect(
+            server.local_addr().unwrap(),
+            handshake("phone", Some(h264_1080p30()))
+        ),
+        server.accept(),
+    );
+    (client.unwrap(), server.unwrap())
+}
+
+#[tokio::test]
+async fn resolved_addresses_fall_back_on_bind_and_connect() {
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind_targets = [
+        occupied.local_addr().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    ];
+    let server = PhoneCamServer::bind(&bind_targets[..], handshake("desktop", None))
+        .await
+        .unwrap();
+    let targets = ["127.0.0.1:0".parse().unwrap(), server.local_addr().unwrap()];
+    let (client, server) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(
+            PhoneCamClient::connect(&targets[..], handshake("phone", Some(h264_1080p30()))),
+            server.accept(),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(client.peer_handshake().device_name, "desktop");
+    assert_eq!(server.peer_handshake().device_name, "phone");
+}
+
+#[tokio::test]
+async fn dropping_owner_drains_queued_messages_and_closes_retained_senders() {
+    let (client, mut server) = connected_pair().await;
+    let sender = client.sender().clone();
+    let queued = make_frame(12, 42, false);
+    sender.try_send(queued.clone()).unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        sender.closed().await;
+        assert_eq!(server.receiver().recv().await, Some(queued));
+        assert_eq!(server.receiver().recv().await, None);
+    })
+    .await
+    .expect("cloned sender must not keep a dropped connection alive");
+}
+
+#[tokio::test]
+async fn disconnect_is_delivered_once_and_ends_both_sides() {
+    let (client, mut server) = connected_pair().await;
+    let goodbye = Message::Disconnect(Disconnect {
+        reason: Some("finished".to_owned()),
+    });
+    client.sender().try_send(goodbye.clone()).unwrap();
+    client.sender().try_send(make_frame(12, 42, false)).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(server.receiver().recv().await, Some(goodbye));
+        assert_eq!(server.receiver().recv().await, None);
+        client.sender().closed().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn idle_connections_exchange_keepalives_without_delivering_them() {
+    let (mut client, mut server) = connected_pair().await;
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    for connection in [&mut client, &mut server] {
+        assert_eq!(connection.current_state(), ConnectionState::Streaming);
+        assert!(connection.receiver().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn stalled_application_cannot_suspend_keepalive_forever() {
+    let (client, mut server) = connected_pair().await;
+    for _ in 0..=server.receiver().max_capacity() {
+        client
+            .sender()
+            .send(make_frame(1, 42, false))
+            .await
+            .unwrap();
+    }
+    wait_for_state(
+        &server,
+        ConnectionState::Disconnected,
+        Duration::from_secs(7),
+    )
+    .await;
 }
 
 async fn wait_for_state(
@@ -264,4 +363,27 @@ async fn latency() {
         "round-trip latency exceeded 10 ms"
     );
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn fragmented_usb_stream_supports_video_controls_and_unplug() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (desktop, phone) = tokio::io::duplex(7);
+        let (mut desktop, mut phone) = tokio::try_join!(
+            TransportConnection::from_stream(desktop, handshake("desktop", None)),
+            TransportConnection::from_stream(phone, handshake("phone", Some(h264_1080p30()))),
+        )
+        .unwrap();
+        let control = Message::CameraControl(phonecam_protocol::CameraControl::RequestKeyframe);
+        let frame = make_frame(32769, 1234, true);
+        phone.sender().send(frame.clone()).await.unwrap();
+        desktop.sender().send(control.clone()).await.unwrap();
+        assert_eq!(phone.receiver().recv().await, Some(control));
+        assert_eq!(desktop.receiver().recv().await, Some(frame));
+        drop(phone);
+        assert_eq!(desktop.receiver().recv().await, None);
+        assert_eq!(desktop.current_state(), ConnectionState::Disconnected);
+    })
+    .await
+    .expect("small bidirectional buffers must not deadlock during pairing");
 }

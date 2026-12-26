@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Check the version in code. Older Android releases can crash matching a missing version. -->
+    <usb-accessory manufacturer="PhoneCam" model="PhoneCam" />
+</resources>

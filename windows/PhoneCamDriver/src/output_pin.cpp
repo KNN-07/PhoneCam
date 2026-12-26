@@ -264,8 +264,7 @@ LONG MakeImageSizeBytes(LONG width, LONG height, const GUID& subtype) {
 } 
 
 PhoneCamOutputPin::PhoneCamOutputPin(PhoneCamFilter* filter)
-    : ref_count_(1),
-      filter_(filter),
+    : filter_(filter),
       connected_pin_(nullptr),
       mem_input_pin_(nullptr),
       allocator_(nullptr),
@@ -273,12 +272,8 @@ PhoneCamOutputPin::PhoneCamOutputPin(PhoneCamFilter* filter)
       current_format_{1280, 720, MEDIASUBTYPE_NV12, kDefaultFrameDuration},
       streaming_(false),
       stop_requested_(false),
-      has_last_frame_(false),
-      next_sample_time_(0) {
+      stream_start_(0) {
     ResetMediaType(&connected_media_type_);
-    if (filter_ != nullptr) {
-        filter_->AddRef();
-    }
 }
 
 PhoneCamOutputPin::~PhoneCamOutputPin() {
@@ -301,11 +296,6 @@ PhoneCamOutputPin::~PhoneCamOutputPin() {
         FreeMediaType(&connected_media_type_);
         has_connected_media_type_ = false;
     }
-
-    if (filter_ != nullptr) {
-        filter_->Release();
-        filter_ = nullptr;
-    }
 }
 
 HRESULT PhoneCamOutputPin::StartStreaming(REFERENCE_TIME stream_start) {
@@ -324,8 +314,7 @@ HRESULT PhoneCamOutputPin::StartStreaming(REFERENCE_TIME stream_start) {
             return allocator_hr;
         }
 
-        next_sample_time_ = stream_start;
-        has_last_frame_ = false;
+        stream_start_ = stream_start;
         stop_requested_.store(false, std::memory_order_release);
         streaming_.store(true, std::memory_order_release);
     }
@@ -402,16 +391,12 @@ STDMETHODIMP PhoneCamOutputPin::QueryInterface(REFIID riid, void** ppv) {
 }
 
 STDMETHODIMP_(ULONG) PhoneCamOutputPin::AddRef() {
-    return ref_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+    // The filter owns the pin. External pin references keep both alive.
+    return filter_->AddRef();
 }
 
 STDMETHODIMP_(ULONG) PhoneCamOutputPin::Release() {
-    const ULONG count = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (count == 0) {
-        delete this;
-    }
-
-    return count;
+    return filter_->Release();
 }
 
 STDMETHODIMP PhoneCamOutputPin::Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) {
@@ -437,6 +422,7 @@ STDMETHODIMP PhoneCamOutputPin::Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* 
 
         hr = CopyMediaType(&proposed, pmt);
     } else {
+        std::lock_guard<std::mutex> guard(lock_);
         hr = BuildMediaType(current_format_, &proposed);
     }
 
@@ -446,8 +432,10 @@ STDMETHODIMP PhoneCamOutputPin::Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* 
 
     hr = pReceivePin->ReceiveConnection(this, &proposed);
     if (SUCCEEDED(hr)) {
-        std::lock_guard<std::mutex> guard(lock_);
-        hr = CompleteConnectionLocked(pReceivePin, &proposed);
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            hr = CompleteConnectionLocked(pReceivePin, &proposed);
+        }
         if (FAILED(hr)) {
             pReceivePin->Disconnect();
         }
@@ -594,6 +582,20 @@ STDMETHODIMP PhoneCamOutputPin::EnumMediaTypes(IEnumMediaTypes** ppEnum) {
 
     *ppEnum = nullptr;
 
+    // IAMStreamConfig::SetFormat narrows enumeration to the selected type.
+    // GetStreamCaps still describes every capability.
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (explicit_format_) {
+            AM_MEDIA_TYPE selected{};
+            HRESULT hr = BuildMediaType(current_format_, &selected);
+            if (FAILED(hr)) return hr;
+            hr = MediaTypeEnum::Create(&selected, 1, ppEnum);
+            FreeMediaType(&selected);
+            return hr;
+        }
+    }
+
     AM_MEDIA_TYPE media_types[kSupportedMediaTypeCount];
     for (auto& media_type : media_types) {
         ResetMediaType(&media_type);
@@ -656,32 +658,50 @@ STDMETHODIMP PhoneCamOutputPin::SetFormat(AM_MEDIA_TYPE* pmt) {
         pmt->subtype,
         video_info->AvgTimePerFrame > 0 ? video_info->AvgTimePerFrame : kDefaultFrameDuration};
 
-    std::lock_guard<std::mutex> guard(lock_);
-    current_format_ = requested;
-    has_last_frame_ = false;
-    frame_receiver_.PublishFormat(
-        static_cast<std::uint32_t>(requested.width),
-        static_cast<std::uint32_t>(requested.height),
-        FrameRateForDuration(requested.avg_time_per_frame));
-    last_frame_ = {};
-
-    if (has_connected_media_type_) {
-        FreeMediaType(&connected_media_type_);
-        has_connected_media_type_ = false;
-    }
-
-    if (connected_pin_ != nullptr) {
-        const HRESULT copy_hr = CopyMediaType(&connected_media_type_, pmt);
-        if (FAILED(copy_hr)) {
-            return copy_hr;
+    IPin* peer = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (requested.width == current_format_.width && requested.height == current_format_.height &&
+            requested.subtype == current_format_.subtype &&
+            requested.avg_time_per_frame == current_format_.avg_time_per_frame) {
+            explicit_format_ = true;
+            return S_OK;
         }
-        has_connected_media_type_ = true;
-
-        ReleaseAllocatorLocked();
-        return EnsureAllocatorLocked();
+        if (streaming_.load()) return VFW_E_NOT_STOPPED;
+        if (connected_pin_ == nullptr) {
+            current_format_ = requested;
+            explicit_format_ = true;
+            return S_OK;
+        }
+        peer = connected_pin_;
+        peer->AddRef();
     }
 
-    return S_OK;
+    // Let the graph renegotiate the downstream connection. Only a successful
+    // CompleteConnectionLocked may commit the allocator and publish its format.
+    FILTER_STATE state;
+    HRESULT hr = filter_->GetState(0, &state);
+    if (SUCCEEDED(hr)) {
+        hr = state == State_Stopped ? peer->QueryAccept(pmt) : VFW_E_NOT_STOPPED;
+    }
+    peer->Release();
+    if (hr != S_OK) return FAILED(hr) ? hr : VFW_E_TYPE_NOT_ACCEPTED;
+
+    FILTER_INFO info{};
+    hr = filter_->QueryFilterInfo(&info);
+    if (FAILED(hr)) return hr;
+    if (info.pGraph == nullptr) return VFW_E_NOT_IN_GRAPH;
+    IFilterGraph2* graph = nullptr;
+    hr = info.pGraph->QueryInterface(IID_IFilterGraph2, reinterpret_cast<void**>(&graph));
+    info.pGraph->Release();
+    if (FAILED(hr)) return hr;
+    hr = graph->ReconnectEx(this, pmt);
+    graph->Release();
+    if (hr == S_OK) {
+        std::lock_guard<std::mutex> guard(lock_);
+        explicit_format_ = true;
+    }
+    return hr;
 }
 
 STDMETHODIMP PhoneCamOutputPin::GetFormat(AM_MEDIA_TYPE** ppmt) {
@@ -931,18 +951,15 @@ HRESULT PhoneCamOutputPin::CompleteConnectionLocked(IPin* peer_pin, const AM_MED
     has_connected_media_type_ = true;
 
     const VIDEOINFOHEADER2* video_info = reinterpret_cast<const VIDEOINFOHEADER2*>(media_type->pbFormat);
+    const auto previous_format = current_format_;
     current_format_.width = video_info->bmiHeader.biWidth;
     current_format_.height = video_info->bmiHeader.biHeight > 0 ? video_info->bmiHeader.biHeight : -video_info->bmiHeader.biHeight;
     current_format_.subtype = media_type->subtype;
     current_format_.avg_time_per_frame =
         video_info->AvgTimePerFrame > 0 ? video_info->AvgTimePerFrame : kDefaultFrameDuration;
-    frame_receiver_.PublishFormat(
-        static_cast<std::uint32_t>(current_format_.width),
-        static_cast<std::uint32_t>(current_format_.height),
-        FrameRateForDuration(current_format_.avg_time_per_frame));
-
     hr = EnsureAllocatorLocked();
     if (FAILED(hr)) {
+        current_format_ = previous_format;
         ReleaseAllocatorLocked();
 
         if (mem_input_pin_ != nullptr) {
@@ -959,9 +976,15 @@ HRESULT PhoneCamOutputPin::CompleteConnectionLocked(IPin* peer_pin, const AM_MED
             FreeMediaType(&connected_media_type_);
             has_connected_media_type_ = false;
         }
+        return hr;
     }
 
-    return hr;
+    frame_receiver_.PublishFormat(
+        static_cast<std::uint32_t>(current_format_.width),
+        static_cast<std::uint32_t>(current_format_.height),
+        FrameRateForDuration(current_format_.avg_time_per_frame));
+
+    return S_OK;
 }
 
 HRESULT PhoneCamOutputPin::EnsureAllocatorLocked() {
@@ -1000,6 +1023,10 @@ HRESULT PhoneCamOutputPin::EnsureAllocatorLocked() {
         return hr;
     }
 
+    if (actual.cbBuffer < requested.cbBuffer || actual.cBuffers < 1) {
+        allocator->Release();
+        return VFW_E_BUFFER_OVERFLOW;
+    }
     hr = mem_input_pin_->NotifyAllocator(allocator, FALSE);
     if (FAILED(hr)) {
         allocator->Release();
@@ -1050,6 +1077,7 @@ bool PhoneCamOutputPin::IsSupportedMediaType(const AM_MEDIA_TYPE* media_type) co
 
     const VIDEOINFOHEADER2* video_info = reinterpret_cast<const VIDEOINFOHEADER2*>(media_type->pbFormat);
     const LONG width = video_info->bmiHeader.biWidth;
+    if (video_info->bmiHeader.biHeight == std::numeric_limits<LONG>::min()) return false;
     const LONG height = video_info->bmiHeader.biHeight > 0 ? video_info->bmiHeader.biHeight : -video_info->bmiHeader.biHeight;
 
     if (width <= 0 || height <= 0) {
@@ -1070,11 +1098,13 @@ bool PhoneCamOutputPin::IsSupportedMediaType(const AM_MEDIA_TYPE* media_type) co
         return false;
     }
 
-    if (media_type->subtype == MEDIASUBTYPE_NV12 && ((width % 2) != 0 || (height % 2) != 0)) {
-        return false;
-    }
-
-    return true;
+    const auto bytes = static_cast<ULONG>(MakeImageSizeBytes(width, height, media_type->subtype));
+    const auto& bitmap = video_info->bmiHeader;
+    return bitmap.biSize == sizeof(BITMAPINFOHEADER) && bitmap.biPlanes == 1 &&
+           bitmap.biBitCount == (media_type->subtype == MEDIASUBTYPE_NV12 ? 12 : 16) &&
+           bitmap.biCompression == media_type->subtype.Data1 &&
+           (bitmap.biSizeImage == 0 || bitmap.biSizeImage == bytes) &&
+           (media_type->lSampleSize == 0 || media_type->lSampleSize == bytes);
 }
 
 HRESULT PhoneCamOutputPin::BuildMediaType(const StreamFormat& format, AM_MEDIA_TYPE* media_type) const {
@@ -1103,8 +1133,7 @@ HRESULT PhoneCamOutputPin::BuildMediaType(const StreamFormat& format, AM_MEDIA_T
     video_info->bmiHeader.biWidth = format.width;
     video_info->bmiHeader.biHeight = format.height;
     video_info->bmiHeader.biPlanes = 1;
-    video_info->bmiHeader.biCompression =
-        format.subtype == MEDIASUBTYPE_NV12 ? MAKEFOURCC('N', 'V', '1', '2') : MAKEFOURCC('Y', 'U', 'Y', '2');
+    video_info->bmiHeader.biCompression = format.subtype.Data1;
     video_info->bmiHeader.biBitCount = format.subtype == MEDIASUBTYPE_NV12 ? 12 : 16;
     video_info->bmiHeader.biSizeImage = MakeImageSizeBytes(format.width, format.height, format.subtype);
 
@@ -1151,7 +1180,9 @@ REFERENCE_TIME PhoneCamOutputPin::FrameDurationLocked() const {
 }
 
 void PhoneCamOutputPin::StreamingLoop() {
-    auto next_deadline = std::chrono::steady_clock::now();
+    const auto started = std::chrono::steady_clock::now();
+    auto next_deadline = started;
+    REFERENCE_TIME next_sample_time = 0;
     while (!stop_requested_.load(std::memory_order_acquire)) {
         IMemAllocator* allocator = nullptr;
         IMemInputPin* sink = nullptr;
@@ -1174,34 +1205,37 @@ void PhoneCamOutputPin::StreamingLoop() {
         std::this_thread::sleep_until(next_deadline);
         if (stop_requested_.load(std::memory_order_acquire)) break;
 
-        PhoneCamFrame newest;
-        const bool has_newest = frame_receiver_.TryGetLatestFrame(&newest);
+        if (!frame_receiver_.TryGetLatestFrame(&frame)) continue;
+        // Run's argument is the reference-clock origin, not a sample timestamp.
+        // Catch up after waiting for a producer or a stalled downstream filter.
+        start = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started).count() / 100;
+        IReferenceClock* clock = nullptr;
+        if (SUCCEEDED(filter_->GetSyncSource(&clock)) && clock != nullptr) {
+            REFERENCE_TIME now;
+            if (SUCCEEDED(clock->GetTime(&now))) start = now - stream_start_;
+            clock->Release();
+        }
+        start = std::max(start, next_sample_time);
         {
             std::lock_guard<std::mutex> guard(lock_);
             if (!streaming_.load(std::memory_order_relaxed) ||
                 allocator_ == nullptr || mem_input_pin_ == nullptr) {
                 continue;
             }
-            if (has_newest &&
-                newest.width == static_cast<std::uint32_t>(current_format_.width) &&
-                newest.height == static_cast<std::uint32_t>(current_format_.height)) {
-                last_frame_ = std::move(newest);
-                has_last_frame_ = true;
-            }
-            if (!has_last_frame_) continue;
-            frame = last_frame_;
+            if (frame.width != static_cast<std::uint32_t>(current_format_.width) ||
+                frame.height != static_cast<std::uint32_t>(current_format_.height)) continue;
             allocator = allocator_;
             sink = mem_input_pin_;
             allocator->AddRef();
             sink->AddRef();
             duration = FrameDurationLocked();
-            start = next_sample_time_;
             stop = start + duration;
-            next_sample_time_ = stop;
+            next_sample_time = stop;
         }
 
         IMediaSample* sample = nullptr;
-        const HRESULT buffer_hr = allocator->GetBuffer(&sample, &start, &stop, 0);
+        const HRESULT buffer_hr = allocator->GetBuffer(&sample, &start, &stop, AM_GBF_NOWAIT);
         allocator->Release();
         if (FAILED(buffer_hr) || sample == nullptr) {
             sink->Release();

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="2.7"
+        android:scaleY="2.7"
+        android:translateX="21.6"
+        android:translateY="21.6">
+        <path
+            android:fillColor="@color/brand_blades"
+            android:pathData="M15.50,9.52L21.04,10.28A9.2,9.2 0 0,1 18.97,18.01ZM15.89,13.79L18.01,18.97A9.2,9.2 0 0,1 10.28,21.04ZM12.39,16.27L8.97,20.69A9.2,9.2 0 0,1 3.31,15.03ZM8.50,14.48L2.96,13.72A9.2,9.2 0 0,1 5.03,5.99ZM8.11,10.21L5.99,5.03A9.2,9.2 0 0,1 13.72,2.96Z" />
+        <path
+            android:fillColor="@color/brand_link"
+            android:pathData="M14.70,6.55a2.75,2.75 0 1,0 5.5,0a2.75,2.75 0 1,0 -5.5,0Z" />
+    </group>
+</vector>

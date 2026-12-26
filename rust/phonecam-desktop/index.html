@@ -3,115 +3,194 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
     <title>PhoneCam</title>
+    <link rel="icon" href="data:," />
     <link rel="stylesheet" href="./src/styles.css" />
   </head>
-  <body>
-    <div class="app-container">
-      <header class="header">
-        <h1>PhoneCam</h1>
-        <div id="status-indicator" class="status disconnected">
-          <span class="status-dot"></span>
-          <span class="status-text">Disconnected</span>
-          <span class="fps-counter" style="display: none; margin-left: 10px;">FPS: -</span>
-        </div>
+  <body data-phase="checking">
+    <svg class="sprite" aria-hidden="true" focusable="false">
+      <!-- Same paths as android/app/src/main/res/drawable/ic_brand_mark.xml -->
+      <symbol id="brand-mark" viewBox="0 0 24 24">
+        <path
+          fill="currentColor"
+          d="M15.50,9.52L21.04,10.28A9.2,9.2 0 0,1 18.97,18.01ZM15.89,13.79L18.01,18.97A9.2,9.2 0 0,1 10.28,21.04ZM12.39,16.27L8.97,20.69A9.2,9.2 0 0,1 3.31,15.03ZM8.50,14.48L2.96,13.72A9.2,9.2 0 0,1 5.03,5.99ZM8.11,10.21L5.99,5.03A9.2,9.2 0 0,1 13.72,2.96Z"
+        />
+        <circle class="mark-link" cx="17.45" cy="6.55" r="2.75" />
+      </symbol>
+    </svg>
+
+    <div class="app">
+      <header class="titlebar">
+        <h1 class="brand">
+          <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#brand-mark" /></svg>
+          PhoneCam
+        </h1>
+        <p id="status-indicator" class="status">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span class="status-text">Checking receiver</span>
+        </p>
       </header>
 
-      <main class="main-content">
-        <section class="settings-section">
-          <h2>Settings</h2>
-          <div class="settings-grid">
-            <div class="setting-item">
-              <label for="resolution-select">Resolution</label>
-              <select id="resolution-select" class="select-field">
-                <option value="640x480">480p (640x480)</option>
-                <option value="1280x720" selected>720p (1280x720)</option>
-                <option value="1920x1080">1080p (1920x1080)</option>
-                <option value="2560x1440">1440p (2560x1440)</option>
-                <option value="3840x2160">4K (3840x2160)</option>
-              </select>
+      <main class="workspace">
+        <section class="stage" aria-label="Receiver">
+          <div class="stage-body">
+            <div class="viewfinder">
+              <div id="view-mark" class="view view-mark">
+                <svg class="aperture" aria-hidden="true" focusable="false"><use href="#brand-mark" /></svg>
+                <p id="preview-message" class="muted" role="status"></p>
+              </div>
+              <img id="preview-image" class="view" alt="Live preview from the phone camera" draggable="false" hidden />
+              <div id="view-qr" class="view view-qr" hidden>
+                <img id="qr-code-image" alt="" width="240" height="240" draggable="false" />
+              </div>
+              <div id="view-usb" class="view view-usb" hidden>
+                <svg viewBox="0 0 168 96" aria-hidden="true" focusable="false">
+                  <rect x="9" y="12" width="40" height="72" rx="7" />
+                  <path d="M24 20h10" />
+                  <rect x="93" y="22" width="58" height="42" rx="5" />
+                  <path d="M85 74h74" />
+                  <path class="cable" d="M49 48h12c10 0 10-5 20-5h12" />
+                </svg>
+              </div>
             </div>
-            <div class="setting-item">
-              <label for="fps-select">FPS</label>
-              <select id="fps-select" class="select-field">
-                <option value="15">15 FPS</option>
-                <option value="30" selected>30 FPS</option>
-                <option value="60">60 FPS</option>
-              </select>
-            </div>
-            <div class="setting-item">
-              <label for="codec-select">Codec</label>
-              <select id="codec-select" class="select-field">
-                <option value="h264" selected>H.264</option>
-                <option value="hevc">HEVC</option>
-                <option value="auto">Auto</option>
-              </select>
-            </div>
-          </div>
-          <p id="active-profile" class="settings-summary" aria-live="polite">
-            Active: waiting for phone
-          </p>
-        </section>
 
-        <section class="discovery-section">
-          <h2>Connect Your Phone</h2>
-          <div class="device-list-container connection-help">
-            <p>Keep this receiver listening, then choose this desktop in the PhoneCam mobile app.</p>
-            <p>Use the QR code when local-network discovery is unavailable.</p>
-          </div>
-        </section>
-
-        <section class="qr-connect-section">
-          <h2>QR Code Fallback</h2>
-          <div class="action-group" style="margin-bottom: 12px;">
-            <button id="show-qr-btn" class="btn primary-btn">Show QR Code</button>
-            <button id="hide-qr-btn" class="btn secondary-btn" hidden>Hide QR Code</button>
-          </div>
-
-          <div id="qr-code-panel" class="device-list-container" hidden>
-            <div
-              id="qr-code-image"
-              style="display: flex; justify-content: center; align-items: center; margin-bottom: 12px;"
-            ></div>
-            <div>
-              <strong>Connection URI</strong>
-              <p id="qr-code-uri" style="word-break: break-all; margin: 6px 0 10px;"></p>
-              <ul id="qr-code-uri-list" class="device-list" style="max-height: 110px; overflow: auto;"></ul>
+            <div class="stage-copy">
+              <div role="status">
+                <h2 id="stage-title">Checking receiver</h2>
+                <p id="stage-detail">Asking the PhoneCam service for its status.</p>
+                <ol id="usb-steps" hidden></ol>
+              </div>
+              <p id="active-profile" class="readout" hidden></p>
+              <p id="receiver-error" class="error-detail" role="alert" hidden></p>
+              <div id="pairing-details" class="pairing-details" hidden>
+                <p>
+                  <span class="muted">Address in this code</span>
+                  <span id="qr-code-address" class="address"></span>
+                </p>
+                <details id="other-addresses" hidden>
+                  <summary>Other addresses on this computer</summary>
+                  <ul id="qr-code-address-list"></ul>
+                </details>
+              </div>
+              <div class="stage-tools">
+                <button id="refresh-qr-btn" class="btn btn-quiet" type="button" hidden>Refresh code</button>
+                <button id="preview-btn" class="btn btn-quiet" type="button" hidden>Hide preview</button>
+                <button
+                  id="output-btn"
+                  class="btn btn-quiet btn-notice"
+                  type="button"
+                  aria-expanded="false"
+                  aria-controls="output-problem"
+                  hidden
+                >Preview only</button>
+              </div>
+              <div id="output-problem" class="output-problem" hidden>
+                <p id="output-summary">Pairing works, but other apps can't use PhoneCam as a camera yet.</p>
+                <p id="output-error"></p>
+              </div>
             </div>
           </div>
-        </section>
 
-        <section class="manual-connect-section">
-          <h2>Receiver Controls</h2>
-          <div class="input-group">
-            <input type="text" id="ip-input" placeholder="Optional Android USB serial" class="input-field" />
-            <input type="number" id="port-input" value="7878" placeholder="Port" class="input-field port-field" />
-          </div>
-          <div class="action-group">
-            <button id="connect-btn" class="btn primary-btn">Start Wi-Fi Receiver</button>
-            <button id="usb-connect-btn" class="btn primary-btn">Enable Android USB</button>
-            <button id="disconnect-btn" class="btn secondary-btn" disabled>Stop Receiver</button>
+          <div class="stage-actions">
+            <p id="receiver-target" class="muted"></p>
+            <button id="receiver-btn" class="btn" type="button" aria-disabled="true">Start receiver</button>
           </div>
         </section>
 
-        <section class="manual-connect-section">
-          <h2>Camera Control</h2>
-          <div
-            class="device-list-container"
-            style="display: flex; justify-content: space-between; align-items: center; gap: 12px;"
-          >
-            <p style="margin: 0; color: var(--on-surface); font-weight: 500;">
-              Current Camera:
-              <span id="camera-state-text">Back</span>
-            </p>
-            <button id="switch-camera-btn" class="btn secondary-btn" disabled>Switch to Front Camera</button>
-          </div>
-        </section>
+        <div class="controls">
+          <section aria-labelledby="stream-heading">
+            <h2 id="stream-heading">Stream</h2>
+            <form id="stream-form" aria-describedby="stream-hint">
+              <fieldset class="field">
+                <legend>Resolution</legend>
+                <div class="segments">
+                  <label><input type="radio" name="resolution" value="640x480" /><span>480p</span></label>
+                  <label><input type="radio" name="resolution" value="1280x720" checked /><span>720p</span></label>
+                  <label><input type="radio" name="resolution" value="1920x1080" /><span>1080p</span></label>
+                  <label><input type="radio" name="resolution" value="2560x1440" /><span>1440p</span></label>
+                  <label><input type="radio" name="resolution" value="3840x2160" /><span>4K</span></label>
+                </div>
+              </fieldset>
+              <fieldset class="field">
+                <legend>Frame rate</legend>
+                <div class="segments">
+                  <label><input type="radio" name="fps" value="15" /><span>15 fps</span></label>
+                  <label><input type="radio" name="fps" value="30" checked /><span>30 fps</span></label>
+                  <label><input type="radio" name="fps" value="60" /><span>60 fps</span></label>
+                </div>
+              </fieldset>
+              <fieldset class="field">
+                <legend>Codec</legend>
+                <div class="segments">
+                  <label><input type="radio" name="codec" value="h264" checked /><span>H.264</span></label>
+                  <label><input type="radio" name="codec" value="hevc" /><span>HEVC</span></label>
+                  <label><input type="radio" name="codec" value="auto" /><span>Auto</span></label>
+                </div>
+              </fieldset>
+            </form>
+            <p id="stream-hint" class="hint" role="status"></p>
+            <p id="stream-error" class="error-detail" role="alert" hidden></p>
+          </section>
+
+          <section aria-labelledby="camera-heading">
+            <h2 id="camera-heading">Phone camera</h2>
+            <div class="button-pair" role="group" aria-labelledby="camera-heading" aria-describedby="camera-hint">
+              <button id="camera-back-btn" class="btn" type="button" aria-pressed="false" disabled>Back</button>
+              <button id="camera-front-btn" class="btn" type="button" aria-pressed="false" disabled>Front</button>
+            </div>
+            <p id="camera-hint" class="hint"></p>
+            <p id="camera-error" class="error-detail" role="alert" hidden></p>
+          </section>
+
+          <section aria-labelledby="connection-heading">
+            <h2 id="connection-heading">Connection</h2>
+            <div class="button-row" role="group" aria-labelledby="connection-heading" aria-describedby="connection-hint">
+              <button id="wifi-btn" class="btn" type="button" aria-pressed="false">Wi-Fi</button>
+              <button id="android-btn" class="btn" type="button" aria-pressed="false">Android USB</button>
+              <button id="ios-btn" class="btn" type="button" aria-pressed="false">iPhone USB</button>
+            </div>
+            <p id="connection-hint" class="hint"></p>
+            <p id="connection-error" class="error-detail" role="alert" hidden></p>
+            <details id="connection-advanced">
+              <summary>Advanced</summary>
+              <form id="connection-form" novalidate>
+                <div class="connection-fields">
+                  <div class="field">
+                    <label for="port-input">Port</label>
+                    <input
+                      id="port-input"
+                      type="text"
+                      inputmode="numeric"
+                      autocomplete="off"
+                      maxlength="5"
+                      value="7878"
+                      aria-describedby="port-hint connection-error"
+                    />
+                  </div>
+                  <div class="field">
+                    <label for="device-input">USB device ID <span class="muted">(optional)</span></label>
+                    <input
+                      id="device-input"
+                      type="text"
+                      autocomplete="off"
+                      autocapitalize="off"
+                      spellcheck="false"
+                      aria-describedby="device-hint"
+                    />
+                  </div>
+                </div>
+                <p id="port-hint" class="hint">The port applies to Wi-Fi and ADB.</p>
+                <p id="device-hint" class="hint">With several phones plugged in, enter one Android serial or iPhone UDID.</p>
+                <button id="adb-btn" class="btn" type="button" aria-pressed="false" aria-describedby="adb-hint">Use Android ADB</button>
+                <p id="adb-hint" class="hint">A fallback if Android USB doesn't work. Needs adb on this computer and USB debugging on the phone.</p>
+              </form>
+            </details>
+          </section>
+
+          <p class="version">Version <span id="app-version"></span></p>
+        </div>
       </main>
-      
-      <footer class="footer">
-        <p>PhoneCam Desktop v0.1.0</p>
-      </footer>
     </div>
     <script type="module" src="./src/main.js"></script>
   </body>
